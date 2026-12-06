@@ -1,0 +1,1227 @@
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import {
+  DEMO_CONVERSATIONS,
+  DEMO_COMPLAINTS,
+  DEMO_NOTIFICATIONS,
+  DEMO_PARTNER_ENQUIRIES,
+  DEMO_PARTNER_MAINTENANCE,
+  DEMO_PARTNER_RENTALS,
+  INITIAL_DEMO_USER,
+} from '../data/advocacyAndPartnerData';
+import {
+  DEMO_POSTS,
+  DEMO_SUGGESTED_ACCOUNTS,
+} from '../data/communityData';
+import { DEMO_PROPERTIES } from '../data/propertiesData';
+import { DEMO_ROOMMATES } from '../data/roommatesData';
+import {
+  AccountType,
+  AdvocacyAttachment,
+  AdvocacyComplaint,
+  AppNotification,
+  ComplaintCategory,
+  ConversationThread,
+  PartnerEnquiry,
+  PartnerMaintenanceItem,
+  PartnerRentalRecord,
+  PartnerRole,
+  PartnerVerificationStatus,
+  PreferredContactMethod,
+  PropertyListing,
+  PropertyRequestCurrency,
+  PropertyRequestPeriod,
+  PropertyRequestRecord,
+  PropertyRequestSpecifications,
+  PropertyRequestType,
+  RoommateProfile,
+  ScheduledPost,
+  SocialPost,
+  SuggestedAccount,
+  UserProfileData,
+} from '../types/syntonia';
+
+interface NewPostInput {
+  content: string;
+  category: SocialPost['category'];
+  hashtags: string[];
+  mediaImage?: string;
+  mediaImages?: string[];
+  mediaVideoUrl?: string;
+  mediaVideoName?: string;
+  hasVideoPlaceholder?: boolean;
+}
+
+interface NewComplaintInput {
+  category: ComplaintCategory;
+  propertyReference: string;
+  description: string;
+  dateOccurred: string;
+  attachments?: AdvocacyAttachment[];
+}
+
+interface NewPartnerApplication {
+  fullName: string;
+  email: string;
+  phone: string;
+  residentialAddress: string;
+  state: string;
+  role: PartnerRole;
+  businessName: string;
+  yearsExperience: string;
+  areasOfOperation: string;
+  propertiesManaged: string;
+  idType: string;
+  idNumber: string;
+}
+
+export interface NewPropertyRequestInput {
+  propertyType: PropertyRequestType;
+  preferredState: string;
+  preferredCity: string;
+  preferredArea: string;
+  preferredStreetsOrLandmarks?: string;
+  budgetMin: number;
+  budgetMax: number;
+  currency: PropertyRequestCurrency;
+  paymentPeriod: PropertyRequestPeriod;
+  specifications: PropertyRequestSpecifications;
+  additionalRequirements: string;
+  requesterPhone: string;
+  preferredContactMethod: PreferredContactMethod;
+}
+
+export interface HomeFeedRefreshResult {
+  hasNewContent: boolean;
+  newPropertiesCount: number;
+  newPostsCount: number;
+  updatedCount: number;
+  updatedAt: string;
+}
+
+interface SyntoniaContextValue {
+  user: UserProfileData;
+  accountType: AccountType;
+  isDemoAuthenticated: boolean;
+  loginDemo: (email: string) => Promise<void>;
+  registerDemo: (payload: {
+    fullName: string;
+    username: string;
+    email: string;
+    state: string;
+    promoCode: string;
+  }) => Promise<void>;
+  logoutDemo: () => void;
+  updateProfile: (patch: Partial<UserProfileData>) => Promise<void>;
+
+  properties: PropertyListing[];
+  savedPropertyIds: string[];
+  isInitialFeedLoading: boolean;
+  isRefreshingFeed: boolean;
+  toggleSaveProperty: (propertyId: string) => void;
+  submitPartnerProperty: (
+    listing: Omit<PropertyListing, 'id' | 'referenceId' | 'createdAt' | 'approvalStatus' | 'verifiedBySyntonia'>
+  ) => PropertyListing;
+  refreshHomeFeed: () => Promise<HomeFeedRefreshResult>;
+
+  posts: SocialPost[];
+  scheduledPosts: ScheduledPost[];
+  suggestedAccounts: SuggestedAccount[];
+  followedHandles: string[];
+  toggleLikePost: (postId: string) => void;
+  toggleRepostPost: (postId: string) => void;
+  toggleBookmarkPost: (postId: string) => void;
+  addCommentToPost: (postId: string, content: string) => void;
+  createPost: (input: NewPostInput) => SocialPost;
+  schedulePost: (input: NewPostInput & { scheduledFor: string }) => ScheduledPost;
+  publishScheduledNow: (scheduledId: string) => void;
+  cancelScheduledPost: (scheduledId: string) => void;
+  toggleFollowAccount: (accountId: string) => Promise<void>;
+  toggleFollowByUsername: (usernameOrHandle: string) => Promise<{
+    isFollowing: boolean;
+    targetFollowersCount?: number;
+  } | null>;
+  isFollowingHandle: (handleOrUsername: string) => boolean;
+
+  myPropertyRequests: PropertyRequestRecord[];
+  myPropertyRequestsLoading: boolean;
+  submitPropertyRequest: (input: NewPropertyRequestInput) => Promise<{
+    request: PropertyRequestRecord;
+    message: string;
+  }>;
+  fetchMyPropertyRequests: () => Promise<PropertyRequestRecord[]>;
+  cancelPropertyRequest: (requestId: string) => Promise<PropertyRequestRecord>;
+
+  roommates: RoommateProfile[];
+  toggleRoommateInterest: (roommateId: string) => void;
+  addRoommateProfile: (
+    profile: Omit<RoommateProfile, 'id' | 'initials' | 'compatibilityScore' | 'pulseScore' | 'isActive'>
+  ) => void;
+
+  complaints: AdvocacyComplaint[];
+  submitComplaint: (input: NewComplaintInput) => AdvocacyComplaint;
+
+  partnerStatus: PartnerVerificationStatus;
+  partnerRole: PartnerRole | null;
+  partnerSubmittedProperties: PropertyListing[];
+  partnerManagedListings: PropertyListing[];
+  partnerListingsLoading: boolean;
+  partnerListingsError: string | null;
+  partnerRentals: PartnerRentalRecord[];
+  partnerEnquiries: PartnerEnquiry[];
+  partnerMaintenance: PartnerMaintenanceItem[];
+  submitPartnerApplication: (app: NewPartnerApplication) => Promise<void>;
+  setDemoPartnerStatus: (status: PartnerVerificationStatus, role?: PartnerRole) => Promise<void>;
+  switchDemoAccount: (
+    mode: 'tenant' | 'approved-partner' | 'pending-partner' | 'admin',
+    role?: PartnerRole
+  ) => Promise<void>;
+  refreshPartnerSpaceListings: () => Promise<void>;
+  createPartnerSpaceListing: (payload: Record<string, unknown>) => Promise<PropertyListing>;
+  updatePartnerSpaceListing: (id: string, patch: Partial<PropertyListing>) => Promise<PropertyListing>;
+  deletePartnerSpaceListing: (id: string) => Promise<void>;
+
+  conversations: ConversationThread[];
+  sendMessage: (threadId: string, text: string) => void;
+  startOrOpenThread: (participant: {
+    name: string;
+    handle: string;
+    initials: string;
+    contextLabel: string;
+  }) => string;
+
+  notifications: AppNotification[];
+  unreadNotificationsCount: number;
+  unreadMessagesCount: number;
+  refreshNotifications: () => Promise<void>;
+  markAllNotificationsRead: () => void;
+  markNotificationRead: (id: string) => void;
+}
+
+const SyntoniaContext = createContext<SyntoniaContextValue | null>(null);
+
+function normalizeHandleKey(handleOrUsername: string): string {
+  return handleOrUsername.trim().replace(/^@+/, '').toLowerCase();
+}
+
+export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [user, setUser] = useState<UserProfileData>(INITIAL_DEMO_USER);
+  const [accountType, setAccountType] = useState<AccountType>('tenant');
+  const [isDemoAuthenticated, setIsDemoAuthenticated] = useState<boolean>(true);
+
+  const [properties, setProperties] = useState<PropertyListing[]>(DEMO_PROPERTIES);
+  const [savedPropertyIds, setSavedPropertyIds] = useState<string[]>(['prop-lekki-2bed']);
+  const [partnerSubmittedProperties, setPartnerSubmittedProperties] = useState<PropertyListing[]>([]);
+  const [isInitialFeedLoading, setIsInitialFeedLoading] = useState<boolean>(true);
+  const [isRefreshingFeed, setIsRefreshingFeed] = useState<boolean>(false);
+
+  const [posts, setPosts] = useState<SocialPost[]>(DEMO_POSTS);
+  const [scheduledPosts, setScheduledPosts] = useState<ScheduledPost[]>([]);
+  const [suggestedAccounts, setSuggestedAccounts] = useState<SuggestedAccount[]>(DEMO_SUGGESTED_ACCOUNTS);
+  const [followedHandles, setFollowedHandles] = useState<string[]>(['syntonia']);
+
+  const [myPropertyRequests, setMyPropertyRequests] = useState<PropertyRequestRecord[]>([]);
+  const [myPropertyRequestsLoading, setMyPropertyRequestsLoading] = useState(false);
+
+  const [roommates, setRoommates] = useState<RoommateProfile[]>(DEMO_ROOMMATES);
+  const [complaints, setComplaints] = useState<AdvocacyComplaint[]>(DEMO_COMPLAINTS);
+
+  const [partnerStatus, setPartnerStatus] = useState<PartnerVerificationStatus>('Not Applied');
+  const [partnerRole, setPartnerRole] = useState<PartnerRole | null>(null);
+  const [partnerManagedListings, setPartnerManagedListings] = useState<PropertyListing[]>([]);
+  const [partnerListingsLoading, setPartnerListingsLoading] = useState(false);
+  const [partnerListingsError, setPartnerListingsError] = useState<string | null>(null);
+  const [partnerRentals] = useState<PartnerRentalRecord[]>(DEMO_PARTNER_RENTALS);
+  const [partnerEnquiries, setPartnerEnquiries] = useState<PartnerEnquiry[]>(DEMO_PARTNER_ENQUIRIES);
+  const [partnerMaintenance] = useState<PartnerMaintenanceItem[]>(DEMO_PARTNER_MAINTENANCE);
+
+  const [conversations, setConversations] = useState<ConversationThread[]>(DEMO_CONVERSATIONS);
+  const [notifications, setNotifications] = useState<AppNotification[]>(DEMO_NOTIFICATIONS);
+
+  const propertiesRef = useRef(properties);
+  const postsRef = useRef(posts);
+  propertiesRef.current = properties;
+  postsRef.current = posts;
+
+  const refreshNotifications = useCallback(async () => {
+    try {
+      const res = await fetch('/api/notifications', { credentials: 'include' });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.notifications)) {
+          setNotifications(data.notifications);
+        }
+      }
+    } catch {
+      // Keep current notifications if offline
+    }
+  }, []);
+
+  const refreshFollowHandles = useCallback(async () => {
+    try {
+      const res = await fetch('/api/users/following/handles', { credentials: 'include' });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.handles)) {
+          const keys = data.handles.map((h: string) => normalizeHandleKey(h));
+          setFollowedHandles(keys);
+          setSuggestedAccounts((prev) =>
+            prev.map((acc) => ({
+              ...acc,
+              isFollowing: keys.includes(normalizeHandleKey(acc.handle)),
+            }))
+          );
+          setPosts((prev) =>
+            prev.map((p) => ({
+              ...p,
+              isFollowingAuthor: keys.includes(normalizeHandleKey(p.authorHandle)),
+            }))
+          );
+        }
+      }
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  const refreshHomeFeed = useCallback(async (): Promise<HomeFeedRefreshResult> => {
+    setIsRefreshingFeed(true);
+    try {
+      const res = await fetch('/api/feed/home', { credentials: 'include' });
+      if (!res.ok) {
+        throw new Error('Unable to refresh feed right now. Please try again.');
+      }
+      const data = await res.json();
+      const nextProps: PropertyListing[] = Array.isArray(data.properties) ? data.properties : [];
+      const nextPosts: SocialPost[] = Array.isArray(data.posts) ? data.posts : [];
+
+      const prevPropMap = new Map(propertiesRef.current.map((p) => [p.id, p]));
+      const prevPostMap = new Map(postsRef.current.map((p) => [p.id, p]));
+
+      const newPropertiesCount = nextProps.filter((p) => !prevPropMap.has(p.id)).length;
+      const newPostsCount = nextPosts.filter((p) => !prevPostMap.has(p.id)).length;
+
+      let updatedProps = 0;
+      for (const p of nextProps) {
+        const prev = prevPropMap.get(p.id);
+        if (
+          prev &&
+          (prev.availability !== p.availability ||
+            prev.priceNaira !== p.priceNaira ||
+            prev.title !== p.title)
+        ) {
+          updatedProps += 1;
+        }
+      }
+
+      let updatedPosts = 0;
+      for (const post of nextPosts) {
+        const prev = prevPostMap.get(post.id);
+        if (
+          prev &&
+          (prev.likes !== post.likes ||
+            prev.reposts !== post.reposts ||
+            prev.comments.length !== post.comments.length)
+        ) {
+          updatedPosts += 1;
+        }
+      }
+
+      if (nextProps.length > 0) setProperties(nextProps);
+      if (nextPosts.length > 0) setPosts(nextPosts);
+
+      const updatedCount = updatedProps + updatedPosts;
+      const hasNewContent = newPropertiesCount > 0 || newPostsCount > 0 || updatedCount > 0;
+
+      return {
+        hasNewContent,
+        newPropertiesCount,
+        newPostsCount,
+        updatedCount,
+        updatedAt: data.updatedAt || new Date().toISOString(),
+      };
+    } finally {
+      setIsRefreshingFeed(false);
+    }
+  }, []);
+
+  const refreshPartnerSpaceListings = useCallback(async () => {
+    setPartnerListingsLoading(true);
+    setPartnerListingsError(null);
+    try {
+      const res = await fetch('/api/partner/listings', { credentials: 'include' });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        setPartnerManagedListings([]);
+        setPartnerListingsError(
+          errData.error || 'Forbidden: Only approved partner accounts can access Partner Space.'
+        );
+        return;
+      }
+      const data = await res.json();
+      setPartnerManagedListings(Array.isArray(data.listings) ? data.listings : []);
+
+      const enqRes = await fetch('/api/partner/enquiries', { credentials: 'include' });
+      if (enqRes.ok) {
+        const enqData = await enqRes.json();
+        if (Array.isArray(enqData.enquiries)) {
+          setPartnerEnquiries(enqData.enquiries);
+        }
+      }
+    } catch {
+      setPartnerListingsError('Unable to reach Partner Space service.');
+    } finally {
+      setPartnerListingsLoading(false);
+    }
+  }, []);
+
+  const fetchMyPropertyRequests = useCallback(async (): Promise<PropertyRequestRecord[]> => {
+    setMyPropertyRequestsLoading(true);
+    try {
+      const res = await fetch('/api/property-requests/mine', { credentials: 'include' });
+      if (!res.ok) {
+        return [];
+      }
+      const data = await res.json();
+      const list = Array.isArray(data.requests) ? data.requests : [];
+      setMyPropertyRequests(list);
+      return list;
+    } catch {
+      return [];
+    } finally {
+      setMyPropertyRequestsLoading(false);
+    }
+  }, []);
+
+  const applyServerUser = useCallback(
+    (serverUser: UserProfileData & { partnerStatus?: PartnerVerificationStatus; partnerRole?: PartnerRole | null; accountType?: AccountType }) => {
+      setUser({
+        id: serverUser.id,
+        fullName: serverUser.fullName,
+        username: serverUser.username,
+        email: serverUser.email,
+        phone: serverUser.phone || '',
+        bio: serverUser.bio || INITIAL_DEMO_USER.bio,
+        state: serverUser.state || 'Lagos',
+        city: serverUser.city || 'Yaba',
+        joinedDate: serverUser.joinedDate || 'October 2026',
+        pulseScore: serverUser.pulseScore ?? 1185,
+        followersCount: serverUser.followersCount ?? 0,
+        followingCount: serverUser.followingCount ?? 0,
+        roommateSearchActive: Boolean(serverUser.roommateSearchActive),
+        showLikedPostsPublicly: serverUser.showLikedPostsPublicly !== false,
+        promoCodeUsed: serverUser.promoCodeUsed || 'NONE',
+        accountType: serverUser.accountType || 'tenant',
+        isOfficial: serverUser.isOfficial,
+      });
+      setAccountType(serverUser.accountType || 'tenant');
+      setPartnerStatus(serverUser.partnerStatus || 'Not Applied');
+      setPartnerRole(serverUser.partnerRole || null);
+      setIsDemoAuthenticated(true);
+    },
+    []
+  );
+
+  useEffect(() => {
+    let active = true;
+    const fallbackTimer = window.setTimeout(() => {
+      if (active) setIsInitialFeedLoading(false);
+    }, 650);
+
+    fetch('/api/auth/me', { credentials: 'include' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.authenticated === false || !data?.user) {
+          setIsDemoAuthenticated(false);
+          return;
+        }
+        applyServerUser(data.user);
+        if (data.user.partnerStatus === 'Approved') {
+          refreshPartnerSpaceListings();
+        }
+        refreshFollowHandles();
+        refreshNotifications();
+        fetchMyPropertyRequests();
+        return refreshHomeFeed().catch(() => {});
+      })
+      .catch(() => {
+        // Keep initial client demo state if backend is unreachable
+      })
+      .finally(() => {
+        if (active) setIsInitialFeedLoading(false);
+      });
+
+    return () => {
+      active = false;
+      window.clearTimeout(fallbackTimer);
+    };
+  }, [
+    applyServerUser,
+    fetchMyPropertyRequests,
+    refreshFollowHandles,
+    refreshHomeFeed,
+    refreshNotifications,
+    refreshPartnerSpaceListings,
+  ]);
+
+  const loginDemo = async (email: string) => {
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ email }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.user) {
+          applyServerUser(data.user);
+          if (data.user.partnerStatus === 'Approved') {
+            await refreshPartnerSpaceListings();
+          } else {
+            setPartnerManagedListings([]);
+          }
+          await Promise.all([
+            refreshHomeFeed().catch(() => {}),
+            refreshFollowHandles(),
+            refreshNotifications(),
+            fetchMyPropertyRequests(),
+          ]);
+          return;
+        }
+      }
+    } catch {
+      // Fallback
+    }
+    setUser((prev) => ({ ...prev, email }));
+    setIsDemoAuthenticated(true);
+  };
+
+  const registerDemo = async (payload: {
+    fullName: string;
+    username: string;
+    email: string;
+    state: string;
+    promoCode: string;
+  }) => {
+    try {
+      const res = await fetch('/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.user) {
+          applyServerUser(data.user);
+          setPartnerManagedListings([]);
+          await Promise.all([
+            refreshFollowHandles(),
+            refreshNotifications(),
+            fetchMyPropertyRequests(),
+          ]);
+          return;
+        }
+      }
+    } catch {
+      // Fallback
+    }
+
+    setUser((prev) => ({
+      ...prev,
+      fullName: payload.fullName,
+      username: payload.username.replace(/^@/, ''),
+      email: payload.email,
+      state: payload.state,
+      promoCodeUsed: payload.promoCode.trim().toUpperCase() || 'NONE',
+      joinedDate: 'December 2026',
+    }));
+    setAccountType('tenant');
+    setPartnerStatus('Not Applied');
+    setPartnerRole(null);
+    setPartnerManagedListings([]);
+    setIsDemoAuthenticated(true);
+  };
+
+  const logoutDemo = () => {
+    fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+    setIsDemoAuthenticated(false);
+    setAccountType('tenant');
+    setPartnerStatus('Not Applied');
+    setPartnerRole(null);
+    setPartnerManagedListings([]);
+    setMyPropertyRequests([]);
+    setNotifications([]);
+  };
+
+  const updateProfile = async (patch: Partial<UserProfileData>) => {
+    setUser((prev) => ({ ...prev, ...patch }));
+    try {
+      const res = await fetch('/api/auth/profile', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(patch),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.user) applyServerUser(data.user);
+      }
+    } catch {
+      // Keep local update
+    }
+  };
+
+  const toggleSaveProperty = (propertyId: string) => {
+    setSavedPropertyIds((prev) =>
+      prev.includes(propertyId) ? prev.filter((id) => id !== propertyId) : [...prev, propertyId]
+    );
+  };
+
+  const submitPartnerProperty: SyntoniaContextValue['submitPartnerProperty'] = (listing) => {
+    const newListing: PropertyListing = {
+      ...listing,
+      id: `prop-pending-${Date.now()}`,
+      referenceId: `SYN-REV-${Math.floor(1000 + Math.random() * 9000)}`,
+      createdAt: new Date().toISOString().slice(0, 10),
+      verifiedBySyntonia: false,
+      approvalStatus: 'Pending Admin Review',
+    };
+    setPartnerSubmittedProperties((prev) => [newListing, ...prev]);
+    return newListing;
+  };
+
+  const toggleLikePost = (postId: string) => {
+    setPosts((prev) =>
+      prev.map((post) =>
+        post.id === postId
+          ? {
+              ...post,
+              isLiked: !post.isLiked,
+              likes: post.isLiked ? Math.max(0, post.likes - 1) : post.likes + 1,
+            }
+          : post
+      )
+    );
+    fetch(`/api/posts/${encodeURIComponent(postId)}/like`, {
+      method: 'POST',
+      credentials: 'include',
+    }).catch(() => {});
+  };
+
+  const toggleRepostPost = (postId: string) => {
+    setPosts((prev) =>
+      prev.map((post) =>
+        post.id === postId
+          ? {
+              ...post,
+              isReposted: !post.isReposted,
+              reposts: post.isReposted ? Math.max(0, post.reposts - 1) : post.reposts + 1,
+            }
+          : post
+      )
+    );
+    fetch(`/api/posts/${encodeURIComponent(postId)}/repost`, {
+      method: 'POST',
+      credentials: 'include',
+    }).catch(() => {});
+  };
+
+  const toggleBookmarkPost = (postId: string) => {
+    setPosts((prev) =>
+      prev.map((post) =>
+        post.id === postId ? { ...post, isBookmarked: !post.isBookmarked } : post
+      )
+    );
+    fetch(`/api/posts/${encodeURIComponent(postId)}/bookmark`, {
+      method: 'POST',
+      credentials: 'include',
+    }).catch(() => {});
+  };
+
+  const addCommentToPost = (postId: string, content: string) => {
+    const trimmed = content.trim();
+    if (!trimmed) return;
+    const initials = user.fullName
+      .split(' ')
+      .map((p) => p[0])
+      .join('')
+      .slice(0, 2)
+      .toUpperCase();
+
+    setPosts((prev) =>
+      prev.map((post) =>
+        post.id === postId
+          ? {
+              ...post,
+              comments: [
+                ...post.comments,
+                {
+                  id: `c-${Date.now()}`,
+                  authorName: user.fullName,
+                  authorHandle: `@${user.username}`,
+                  authorInitials: initials || 'SY',
+                  content: trimmed,
+                  createdAt: 'Just now',
+                },
+              ],
+            }
+          : post
+      )
+    );
+    fetch(`/api/posts/${encodeURIComponent(postId)}/comment`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ content: trimmed }),
+    }).catch(() => {});
+  };
+
+  const createPost = useCallback(
+    (input: NewPostInput): SocialPost => {
+      const initials = user.fullName
+        .split(' ')
+        .map((p) => p[0])
+        .join('')
+        .slice(0, 2)
+        .toUpperCase();
+
+      const tempId = `post-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+      const newPost: SocialPost = {
+        id: tempId,
+        authorId: user.id || 'current-user',
+        authorName: user.fullName,
+        authorHandle: `@${user.username}`,
+        authorInitials: initials || 'AC',
+        authorRole: `Member · ${user.state}`,
+        authorState: user.state,
+        authorPulse: user.pulseScore,
+        category: input.category,
+        feedScope: ['for-you', 'nigeria'],
+        content: input.content.trim(),
+        hashtags: input.hashtags.length > 0 ? input.hashtags : ['#Syntonia'],
+        mediaImage: input.mediaImage,
+        mediaImages: input.mediaImages,
+        mediaVideoUrl: input.mediaVideoUrl,
+        mediaVideoName: input.mediaVideoName,
+        hasVideoPlaceholder: input.hasVideoPlaceholder,
+        videoDuration: input.hasVideoPlaceholder ? '01:30' : undefined,
+        createdAt: 'Just now',
+        likes: 0,
+        reposts: 0,
+        shares: 0,
+        comments: [],
+      };
+      setPosts((prev) => [newPost, ...prev]);
+
+      fetch('/api/posts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(input),
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (data?.post) {
+            setPosts((prev) => prev.map((p) => (p.id === tempId ? data.post : p)));
+          }
+        })
+        .catch(() => {});
+
+      return newPost;
+    },
+    [user.fullName, user.id, user.pulseScore, user.state, user.username]
+  );
+
+  const schedulePost = (input: NewPostInput & { scheduledFor: string }): ScheduledPost => {
+    const scheduled: ScheduledPost = {
+      id: `sched-${Date.now()}`,
+      content: input.content.trim(),
+      category: input.category,
+      hashtags: input.hashtags.length > 0 ? input.hashtags : ['#Syntonia'],
+      mediaImage: input.mediaImage,
+      mediaImages: input.mediaImages,
+      mediaVideoUrl: input.mediaVideoUrl,
+      mediaVideoName: input.mediaVideoName,
+      scheduledFor: input.scheduledFor,
+    };
+    setScheduledPosts((prev) =>
+      [...prev, scheduled].sort(
+        (a, b) => new Date(a.scheduledFor).getTime() - new Date(b.scheduledFor).getTime()
+      )
+    );
+    return scheduled;
+  };
+
+  const publishScheduledNow = (scheduledId: string) => {
+    const target = scheduledPosts.find((s) => s.id === scheduledId);
+    if (!target) return;
+    createPost({
+      content: target.content,
+      category: target.category,
+      hashtags: target.hashtags,
+      mediaImage: target.mediaImage,
+      mediaImages: target.mediaImages,
+      mediaVideoUrl: target.mediaVideoUrl,
+      mediaVideoName: target.mediaVideoName,
+    });
+    setScheduledPosts((prev) => prev.filter((s) => s.id !== scheduledId));
+  };
+
+  const cancelScheduledPost = (scheduledId: string) => {
+    setScheduledPosts((prev) => prev.filter((s) => s.id !== scheduledId));
+  };
+
+  useEffect(() => {
+    if (scheduledPosts.length === 0) return;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      const due = scheduledPosts.filter((item) => new Date(item.scheduledFor).getTime() <= now);
+      if (due.length > 0) {
+        due.forEach((item) => {
+          createPost({
+            content: item.content,
+            category: item.category,
+            hashtags: item.hashtags,
+            mediaImage: item.mediaImage,
+            mediaImages: item.mediaImages,
+            mediaVideoUrl: item.mediaVideoUrl,
+            mediaVideoName: item.mediaVideoName,
+          });
+        });
+        setScheduledPosts((prev) =>
+          prev.filter((item) => new Date(item.scheduledFor).getTime() > now)
+        );
+      }
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [createPost, scheduledPosts]);
+
+  const isFollowingHandle = useCallback(
+    (handleOrUsername: string) => {
+      const key = normalizeHandleKey(handleOrUsername);
+      return followedHandles.includes(key);
+    },
+    [followedHandles]
+  );
+
+  const toggleFollowByUsername = useCallback(
+    async (usernameOrHandle: string) => {
+      const key = normalizeHandleKey(usernameOrHandle);
+      if (!key || key === normalizeHandleKey(user.username)) {
+        return null;
+      }
+      const currentlyFollowing = followedHandles.includes(key);
+      const nextFollow = !currentlyFollowing;
+
+      // Optimistic update across handles, suggested accounts, posts, and user following count
+      setFollowedHandles((prev) =>
+        nextFollow ? (prev.includes(key) ? prev : [...prev, key]) : prev.filter((h) => h !== key)
+      );
+      setSuggestedAccounts((prev) =>
+        prev.map((acc) =>
+          normalizeHandleKey(acc.handle) === key ? { ...acc, isFollowing: nextFollow } : acc
+        )
+      );
+      setPosts((prev) =>
+        prev.map((p) =>
+          normalizeHandleKey(p.authorHandle) === key ? { ...p, isFollowingAuthor: nextFollow } : p
+        )
+      );
+      setUser((u) => ({
+        ...u,
+        followingCount: nextFollow ? u.followingCount + 1 : Math.max(0, u.followingCount - 1),
+      }));
+
+      try {
+        const res = await fetch(`/api/users/${encodeURIComponent(key)}/follow`, {
+          method: nextFollow ? 'POST' : 'DELETE',
+          credentials: 'include',
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (typeof data.myFollowingCount === 'number') {
+            setUser((u) => ({ ...u, followingCount: data.myFollowingCount }));
+          }
+          return {
+            isFollowing: Boolean(data.isFollowing),
+            targetFollowersCount:
+              typeof data.targetFollowersCount === 'number' ? data.targetFollowersCount : undefined,
+          };
+        }
+        // Revert if rejected
+        await refreshFollowHandles();
+      } catch {
+        // Keep optimistic state if offline
+      }
+      return { isFollowing: nextFollow };
+    },
+    [followedHandles, refreshFollowHandles, user.username]
+  );
+
+  const toggleFollowAccount = async (accountId: string) => {
+    const acc = suggestedAccounts.find((a) => a.id === accountId);
+    if (!acc) return;
+    await toggleFollowByUsername(acc.handle);
+  };
+
+  const submitPropertyRequest = async (input: NewPropertyRequestInput) => {
+    const res = await fetch('/api/property-requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify(input),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || 'Unable to submit property request.');
+    }
+    setMyPropertyRequests((prev) => [data.request, ...prev]);
+    await refreshNotifications();
+    return {
+      request: data.request as PropertyRequestRecord,
+      message:
+        data.message ||
+        'Your property request has been submitted successfully. Our team and relevant property partners will be notified when we receive your request.',
+    };
+  };
+
+  const cancelPropertyRequest = async (requestId: string): Promise<PropertyRequestRecord> => {
+    const res = await fetch(`/api/property-requests/${encodeURIComponent(requestId)}/cancel`, {
+      method: 'PATCH',
+      credentials: 'include',
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || 'Unable to cancel property request.');
+    }
+    setMyPropertyRequests((prev) => prev.map((r) => (r.id === requestId ? data.request : r)));
+    return data.request;
+  };
+
+  const toggleRoommateInterest = (roommateId: string) => {
+    setRoommates((prev) =>
+      prev.map((rm) => (rm.id === roommateId ? { ...rm, interestSent: !rm.interestSent } : rm))
+    );
+  };
+
+  const addRoommateProfile: SyntoniaContextValue['addRoommateProfile'] = (profile) => {
+    const initials = profile.name
+      .split(' ')
+      .map((p) => p[0])
+      .join('')
+      .slice(0, 2)
+      .toUpperCase();
+    const created: RoommateProfile = {
+      ...profile,
+      id: `rm-${Date.now()}`,
+      initials: initials || 'RM',
+      compatibilityScore: 85,
+      pulseScore: user.pulseScore,
+      isActive: true,
+    };
+    setRoommates((prev) => [created, ...prev]);
+  };
+
+  const submitComplaint = (input: NewComplaintInput): AdvocacyComplaint => {
+    const refId = `ADV-2026-${Math.floor(1000 + Math.random() * 9000)}`;
+    const nowDate = new Date().toISOString().slice(0, 10);
+    const created: AdvocacyComplaint = {
+      id: `cmp-${Date.now()}`,
+      referenceId: refId,
+      category: input.category,
+      propertyReference: input.propertyReference.trim(),
+      description: input.description.trim(),
+      dateOccurred: input.dateOccurred || nowDate,
+      submittedAt: nowDate,
+      status: 'Submitted',
+      assignedOfficer: 'Pending Advocacy Assignment',
+      estimatedResponse: 'Initial acknowledgement logged · Human review within 24–48 business hours',
+      attachments: input.attachments && input.attachments.length > 0 ? input.attachments : undefined,
+      actionsLog: [
+        {
+          date: 'Today',
+          note: 'Complaint recorded in Syntonía Advocacy queue.',
+        },
+      ],
+    };
+    setComplaints((prev) => [created, ...prev]);
+    return created;
+  };
+
+  const submitPartnerApplication = async (app: NewPartnerApplication) => {
+    setPartnerRole(app.role);
+    setPartnerStatus('Pending Review');
+    try {
+      await fetch('/api/partner/apply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(app),
+      });
+    } catch {
+      // Demo fallback
+    }
+  };
+
+  const switchDemoAccount = async (
+    mode: 'tenant' | 'approved-partner' | 'pending-partner' | 'admin',
+    role?: PartnerRole
+  ) => {
+    try {
+      const res = await fetch('/api/auth/switch-account', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ mode, role }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.user) {
+          applyServerUser(data.user);
+          if (data.user.partnerStatus === 'Approved') {
+            await refreshPartnerSpaceListings();
+          } else {
+            setPartnerManagedListings([]);
+            setPartnerListingsError(null);
+          }
+          await Promise.all([
+            refreshHomeFeed().catch(() => {}),
+            refreshFollowHandles(),
+            refreshNotifications(),
+            fetchMyPropertyRequests(),
+          ]);
+          return;
+        }
+      }
+    } catch {
+      // Fallback
+    }
+    if (mode === 'admin') {
+      setAccountType('admin');
+      setPartnerStatus('Not Applied');
+      setPartnerRole(null);
+    } else if (mode === 'approved-partner') {
+      setAccountType('partner');
+      setPartnerStatus('Approved');
+      setPartnerRole(role || 'Landlord');
+    } else if (mode === 'pending-partner') {
+      setAccountType('tenant');
+      setPartnerStatus('Pending Review');
+      setPartnerRole(role || 'Landlord');
+    } else {
+      setAccountType('tenant');
+      setPartnerStatus('Not Applied');
+      setPartnerRole(null);
+    }
+  };
+
+  const setDemoPartnerStatus = async (status: PartnerVerificationStatus, role?: PartnerRole) => {
+    if (status === 'Approved') {
+      await switchDemoAccount('approved-partner', role || partnerRole || 'Landlord');
+    } else if (status === 'Pending Review') {
+      await switchDemoAccount('pending-partner', role || partnerRole || 'Landlord');
+    } else {
+      await switchDemoAccount('tenant');
+    }
+  };
+
+  const createPartnerSpaceListing = async (payload: Record<string, unknown>): Promise<PropertyListing> => {
+    const res = await fetch('/api/partner/listings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || 'Unable to create listing.');
+    }
+    setPartnerManagedListings((prev) => [data.listing, ...prev]);
+    return data.listing;
+  };
+
+  const updatePartnerSpaceListing = async (
+    id: string,
+    patch: Partial<PropertyListing>
+  ): Promise<PropertyListing> => {
+    const res = await fetch(`/api/partner/listings/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify(patch),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || 'Unable to update listing.');
+    }
+    setPartnerManagedListings((prev) =>
+      prev.map((item) => (item.id === id ? data.listing : item))
+    );
+    setProperties((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, ...data.listing } : item))
+    );
+    return data.listing;
+  };
+
+  const deletePartnerSpaceListing = async (id: string): Promise<void> => {
+    const res = await fetch(`/api/partner/listings/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      credentials: 'include',
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || 'Unable to remove listing.');
+    }
+    setPartnerManagedListings((prev) => prev.filter((item) => item.id !== id));
+    setProperties((prev) => prev.filter((item) => item.id !== id));
+  };
+
+  const sendMessage = (threadId: string, text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    setConversations((prev) =>
+      prev.map((thread) =>
+        thread.id === threadId
+          ? {
+              ...thread,
+              unreadCount: 0,
+              lastTimestamp: 'Just now',
+              messages: [
+                ...thread.messages,
+                {
+                  id: `msg-${Date.now()}`,
+                  sender: 'me',
+                  text: trimmed,
+                  timestamp: 'Just now',
+                },
+              ],
+            }
+          : thread
+      )
+    );
+  };
+
+  const startOrOpenThread: SyntoniaContextValue['startOrOpenThread'] = (participant) => {
+    const existing = conversations.find((c) => c.participantHandle === participant.handle);
+    if (existing) {
+      setConversations((prev) =>
+        prev.map((c) => (c.id === existing.id ? { ...c, unreadCount: 0 } : c))
+      );
+      return existing.id;
+    }
+    const newId = `chat-${Date.now()}`;
+    const newThread: ConversationThread = {
+      id: newId,
+      participantName: participant.name,
+      participantHandle: participant.handle,
+      participantInitials: participant.initials,
+      contextLabel: participant.contextLabel,
+      unreadCount: 0,
+      lastTimestamp: 'New',
+      messages: [],
+    };
+    setConversations((prev) => [newThread, ...prev]);
+    return newId;
+  };
+
+  const markAllNotificationsRead = () => {
+    setNotifications((prev) => prev.map((n) => ({ ...n, isRead: true })));
+    fetch('/api/notifications/read-all', {
+      method: 'POST',
+      credentials: 'include',
+    }).catch(() => {});
+  };
+
+  const markNotificationRead = (id: string) => {
+    setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, isRead: true } : n)));
+    fetch(`/api/notifications/${encodeURIComponent(id)}/read`, {
+      method: 'PATCH',
+      credentials: 'include',
+    }).catch(() => {});
+  };
+
+  const unreadNotificationsCount = notifications.filter((n) => !n.isRead).length;
+  const unreadMessagesCount = conversations.reduce((acc, c) => acc + c.unreadCount, 0);
+
+  return (
+    <SyntoniaContext.Provider
+      value={{
+        user,
+        accountType,
+        isDemoAuthenticated,
+        loginDemo,
+        registerDemo,
+        logoutDemo,
+        updateProfile,
+        properties,
+        savedPropertyIds,
+        isInitialFeedLoading,
+        isRefreshingFeed,
+        toggleSaveProperty,
+        submitPartnerProperty,
+        refreshHomeFeed,
+        posts,
+        scheduledPosts,
+        suggestedAccounts,
+        followedHandles,
+        toggleLikePost,
+        toggleRepostPost,
+        toggleBookmarkPost,
+        addCommentToPost,
+        createPost,
+        schedulePost,
+        publishScheduledNow,
+        cancelScheduledPost,
+        toggleFollowAccount,
+        toggleFollowByUsername,
+        isFollowingHandle,
+        myPropertyRequests,
+        myPropertyRequestsLoading,
+        submitPropertyRequest,
+        fetchMyPropertyRequests,
+        cancelPropertyRequest,
+        roommates,
+        toggleRoommateInterest,
+        addRoommateProfile,
+        complaints,
+        submitComplaint,
+        partnerStatus,
+        partnerRole,
+        partnerSubmittedProperties,
+        partnerManagedListings,
+        partnerListingsLoading,
+        partnerListingsError,
+        partnerRentals,
+        partnerEnquiries,
+        partnerMaintenance,
+        submitPartnerApplication,
+        setDemoPartnerStatus,
+        switchDemoAccount,
+        refreshPartnerSpaceListings,
+        createPartnerSpaceListing,
+        updatePartnerSpaceListing,
+        deletePartnerSpaceListing,
+        conversations,
+        sendMessage,
+        startOrOpenThread,
+        notifications,
+        unreadNotificationsCount,
+        unreadMessagesCount,
+        refreshNotifications,
+        markAllNotificationsRead,
+        markNotificationRead,
+      }}
+    >
+      {children}
+    </SyntoniaContext.Provider>
+  );
+};
+
+export function useSyntonia() {
+  const ctx = useContext(SyntoniaContext);
+  if (!ctx) {
+    throw new Error('useSyntonia must be used inside SyntoniaProvider');
+  }
+  return ctx;
+}

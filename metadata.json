@@ -1,0 +1,8 @@
+{
+  "name": "Syntonía",
+  "description": "Syntonía — The Smarter Way to Rent. Nigerian property discovery, roommate matching, tenant advocacy, and youth social community platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
