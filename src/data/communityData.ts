@@ -362,6 +362,49 @@ export const DEMO_TRENDING_TOPICS: TrendingTopic[] = [
   },
 ];
 
+export interface OnboardingInterestTopic {
+  id: string;
+  label: string;
+  iconKey:
+    | 'real-estate'
+    | 'housing'
+    | 'education'
+    | 'technology'
+    | 'business'
+    | 'jobs'
+    | 'scholarships'
+    | 'finance'
+    | 'lifestyle'
+    | 'fashion'
+    | 'food'
+    | 'entertainment'
+    | 'sports'
+    | 'travel'
+    | 'startups'
+    | 'opportunities'
+    | 'networking';
+}
+
+export const ONBOARDING_INTEREST_TOPICS: OnboardingInterestTopic[] = [
+  { id: 'real-estate', label: 'Real Estate', iconKey: 'real-estate' },
+  { id: 'housing-renting', label: 'Housing & Renting', iconKey: 'housing' },
+  { id: 'education-campus', label: 'Education & Campus', iconKey: 'education' },
+  { id: 'technology', label: 'Technology', iconKey: 'technology' },
+  { id: 'business-entrepreneurship', label: 'Business & Entrepreneurship', iconKey: 'business' },
+  { id: 'jobs-careers', label: 'Jobs & Careers', iconKey: 'jobs' },
+  { id: 'scholarships-grants', label: 'Scholarships & Grants', iconKey: 'scholarships' },
+  { id: 'finance-investment', label: 'Finance & Investment', iconKey: 'finance' },
+  { id: 'lifestyle', label: 'Lifestyle', iconKey: 'lifestyle' },
+  { id: 'fashion-beauty', label: 'Fashion & Beauty', iconKey: 'fashion' },
+  { id: 'food-restaurants', label: 'Food & Restaurants', iconKey: 'food' },
+  { id: 'entertainment', label: 'Entertainment', iconKey: 'entertainment' },
+  { id: 'sports', label: 'Sports', iconKey: 'sports' },
+  { id: 'travel', label: 'Travel', iconKey: 'travel' },
+  { id: 'startups', label: 'Startups', iconKey: 'startups' },
+  { id: 'nigerian-opportunities', label: 'Nigerian Opportunities', iconKey: 'opportunities' },
+  { id: 'community-networking', label: 'Community & Networking', iconKey: 'networking' },
+];
+
 export const DEMO_SUGGESTED_ACCOUNTS: SuggestedAccount[] = [
   {
     id: 'acc-syntonia',
@@ -372,7 +415,9 @@ export const DEMO_SUGGESTED_ACCOUNTS: SuggestedAccount[] = [
     state: 'Lagos',
     pulse: 9840,
     isOfficial: true,
-    isFollowing: true,
+    isFollowing: false,
+    categoryLabel: 'Official Platform',
+    interests: ['Housing & Renting', 'Real Estate', 'Community & Networking', 'Nigerian Opportunities'],
   },
   {
     id: 'acc-chidi',
@@ -383,26 +428,104 @@ export const DEMO_SUGGESTED_ACCOUNTS: SuggestedAccount[] = [
     state: 'Lagos',
     pulse: 1420,
     isFollowing: false,
+    categoryLabel: 'Architect & Creator',
+    interests: ['Real Estate', 'Housing & Renting', 'Lifestyle', 'Jobs & Careers'],
+  },
+  {
+    id: 'acc-unilag',
+    name: 'Ibrahim Musa',
+    handle: '@ibrahim_m',
+    initials: 'IM',
+    bio: '400L Computer Science at UNILAG. Sharing campus grants, internships, and Yaba housing notes.',
+    state: 'Lagos',
+    pulse: 910,
+    isFollowing: false,
+    categoryLabel: 'Student & Tech Builder',
+    interests: ['Education & Campus', 'Scholarships & Grants', 'Technology', 'Housing & Renting'],
   },
   {
     id: 'acc-tech',
     name: 'Ngozi Eze',
     handle: '@ngozi_builds',
     initials: 'NE',
-    bio: 'Backend systems, remote work setups & Abuja tech meetups.',
+    bio: 'Backend systems, solar-hybrid remote setups & Abuja tech meetups.',
     state: 'FCT Abuja',
     pulse: 2150,
     isFollowing: false,
+    categoryLabel: 'Software Engineer',
+    interests: ['Technology', 'Startups', 'Jobs & Careers', 'Community & Networking'],
   },
   {
     id: 'acc-biz',
     name: 'Kemi Adeyemi',
     handle: '@kemi_retail',
     initials: 'KA',
-    bio: 'Building retail operations & SME hubs in Ikeja GRA.',
+    bio: 'Founder building skincare retail operations & SME storefronts in Ikeja GRA.',
     state: 'Lagos',
     pulse: 1640,
     isFollowing: false,
+    categoryLabel: 'Business Owner',
+    interests: ['Business & Entrepreneurship', 'Fashion & Beauty', 'Real Estate', 'Lifestyle'],
+  },
+  {
+    id: 'acc-memes',
+    name: 'Damilola Sanni',
+    handle: '@dami_sanni',
+    initials: 'DS',
+    bio: 'Creative producer turning everyday Nigerian city living into short films and comedy.',
+    state: 'Ogun',
+    pulse: 780,
+    isFollowing: false,
+    categoryLabel: 'Creator & Media',
+    interests: ['Entertainment', 'Lifestyle', 'Food & Restaurants', 'Travel'],
+  },
+  {
+    id: 'acc-finance',
+    name: 'Amina Bello',
+    handle: '@amina_finance',
+    initials: 'AB',
+    bio: 'Personal finance analyst breaking down Nigerian treasury bills, rent budgeting, and SME credit.',
+    state: 'FCT Abuja',
+    pulse: 1890,
+    isFollowing: false,
+    categoryLabel: 'Finance & Investment',
+    interests: ['Finance & Investment', 'Business & Entrepreneurship', 'Startups', 'Nigerian Opportunities'],
+  },
+  {
+    id: 'acc-tunde-dev',
+    name: 'Tunde Adebayo',
+    handle: '@tunde_dev',
+    initials: 'TA',
+    bio: 'Full-stack engineer sharing remote engineering roles, Lagos co-working spots, and football.',
+    state: 'Lagos',
+    pulse: 1320,
+    isFollowing: false,
+    categoryLabel: 'Young Professional',
+    interests: ['Technology', 'Jobs & Careers', 'Sports', 'Community & Networking'],
+  },
+  {
+    id: 'acc-opps-org',
+    name: 'Naija Opportunities Desk',
+    handle: '@naija_opps',
+    initials: 'NO',
+    bio: 'Curated weekly scholarships, equity-free grants, NYSC placements, and verified fellowships.',
+    state: 'Nationwide',
+    pulse: 4120,
+    isFollowing: false,
+    categoryLabel: 'Organisation',
+    interests: ['Nigerian Opportunities', 'Scholarships & Grants', 'Education & Campus', 'Jobs & Careers'],
+  },
+  {
+    id: 'acc-food-lagos',
+    name: 'Zainab Kitchen & Travel',
+    handle: '@zainab_explores',
+    initials: 'ZK',
+    bio: 'Hidden Lagos restaurants, weekend getaway guides across West Africa, and shortlet reviews.',
+    state: 'Lagos',
+    pulse: 1140,
+    isFollowing: false,
+    categoryLabel: 'Food & Travel Creator',
+    interests: ['Food & Restaurants', 'Travel', 'Lifestyle', 'Entertainment'],
   },
 ];
 

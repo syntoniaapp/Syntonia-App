@@ -77,7 +77,14 @@ export const PropertyDetailPage: React.FC = () => {
   const activeSlide = property.images[activeIndex] || property.images[0];
   const whatsAppHref = buildPropertyWhatsAppUrl(property.referenceId, property.title);
 
-  const handleShare = () => {
+  const handleShare = async () => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(window.location.href);
+      }
+    } catch {
+      // Clipboard may be restricted in non-HTTPS iframe previews
+    }
     setCopiedShare(true);
     setTimeout(() => setCopiedShare(false), 1800);
   };
@@ -311,7 +318,7 @@ export const PropertyDetailPage: React.FC = () => {
             <div className="p-2.5 rounded-xl bg-[#EEF1FF]/70 border border-slate-200/80">
               <Droplets className="w-4 h-4 text-[#0509F9] mx-auto" />
               <p className="text-[11px] font-semibold text-slate-800 mt-1 tabular-nums">
-                {property.toilets} Toilet
+                {property.toilets} {property.toilets === 1 ? 'Toilet' : 'Toilets'}
               </p>
             </div>
             <div className="p-2.5 rounded-xl bg-[#EEF1FF]/70 border border-slate-200/80">

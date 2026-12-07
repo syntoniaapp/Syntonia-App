@@ -6,6 +6,7 @@ import {
   Droplets,
   FileText,
   Image as ImageIcon,
+  Loader2,
   MessageCircle,
   MessageSquareMore,
   Shield,
@@ -32,6 +33,10 @@ import {
   FormFeedbackBanner,
   SPRING_TACTILE,
 } from '../components/common/MotionPrimitives';
+import { VALIDATION_CONFIG } from '../config/validationConfig';
+import { validateTextRule } from '../utils/validation';
+import { processAndUploadAdvocacyFile } from '../services/mediaService';
+import { FieldError } from '../components/common/ValidationMessage';
 
 const COMPLAINT_CATEGORIES: ComplaintCategory[] = [
   'Unresolved Maintenance',
@@ -63,55 +68,161 @@ export const AdvocacyPage: React.FC = () => {
   const [description, setDescription] = useState('');
   const [attachments, setAttachments] = useState<AdvocacyAttachment[]>([]);
   const [acknowledgementRef, setAcknowledgementRef] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<{
+    propertyRef?: string;
+    dateOccurred?: string;
+    description?: string;
+    attachments?: string;
+  }>({});
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [submitting, setSubmitting] = useState(false);
 
-  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const clearFieldError = (key: keyof typeof fieldErrors) => {
+    setFieldErrors((prev) => {
+      if (!prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    if (formError) setFormError(null);
+  };
+
+  const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
     if (files.length === 0) return;
 
-    const nextItems: AdvocacyAttachment[] = files.map((file) => {
-      if (file.type.startsWith('image/')) {
-        return {
-          name: file.name,
-          kind: 'image',
-          previewUrl: URL.createObjectURL(file),
-        };
-      }
-      if (file.type.startsWith('video/')) {
-        return {
-          name: file.name,
-          kind: 'video',
-          previewUrl: URL.createObjectURL(file),
-        };
-      }
-      return {
-        name: file.name,
-        kind: 'document',
-      };
-    });
+    clearFieldError('attachments');
+    const maxCount = VALIDATION_CONFIG.media.advocacyEvidence.maxCount;
+    const remainingSlots = Math.max(0, maxCount - attachments.length);
+    if (remainingSlots <= 0) {
+      setFieldErrors((prev) => ({
+        ...prev,
+        attachments: `You can attach up to ${maxCount} evidence files per report.`,
+      }));
+      e.target.value = '';
+      return;
+    }
 
-    setAttachments((prev) => [...prev, ...nextItems].slice(0, 6));
+    const toProcess = files.slice(0, remainingSlots);
+    setUploadingFiles(true);
+    setUploadProgress(5);
+
+    const added: AdvocacyAttachment[] = [];
+    let firstError = '';
+    if (files.length > remainingSlots) {
+      firstError = `Only ${remainingSlots} more ${remainingSlots === 1 ? 'file' : 'files'} can be attached (maximum ${maxCount}).`;
+    }
+
+    for (let idx = 0; idx < toProcess.length; idx += 1) {
+      const file = toProcess[idx];
+      try {
+        const result = await processAndUploadAdvocacyFile(file, (pct) => {
+          const base = (idx / toProcess.length) * 100;
+          const share = pct / toProcess.length;
+          setUploadProgress(Math.min(100, Math.round(base + share)));
+        });
+        added.push({
+          name: result.name,
+          kind: result.kind,
+          previewUrl: result.previewUrl,
+          thumbnailUrl: result.thumbnailUrl,
+          mimeType: result.mimeType,
+          sizeBytes: result.sizeBytes,
+        });
+      } catch (err) {
+        if (!firstError) {
+          firstError = err instanceof Error ? err.message : `Could not upload ${file.name}.`;
+        }
+      }
+    }
+
+    if (added.length > 0) {
+      setAttachments((prev) => [...prev, ...added]);
+    }
+    if (firstError) {
+      setFieldErrors((prev) => ({ ...prev, attachments: firstError }));
+    }
+
+    setUploadingFiles(false);
+    setUploadProgress(0);
     e.target.value = '';
   };
 
   const removeAttachment = (index: number) => {
     setAttachments((prev) => prev.filter((_, i) => i !== index));
+    clearFieldError('attachments');
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!propertyRef.trim() || !description.trim()) return;
-    const created = submitComplaint({
-      category,
-      propertyReference: propertyRef,
-      description,
-      dateOccurred,
-      attachments,
-    });
-    setAcknowledgementRef(created.referenceId);
-    setPropertyRef('');
-    setDateOccurred('');
-    setDescription('');
-    setAttachments([]);
+    setFormError(null);
+    setAcknowledgementRef(null);
+
+    const nextErrors: typeof fieldErrors = {};
+    const propCheck = validateTextRule('propertyReference', propertyRef);
+    if (!propCheck.valid) {
+      nextErrors.propertyRef = propCheck.error;
+    }
+
+    if (!dateOccurred) {
+      nextErrors.dateOccurred = 'Select the date the problem occurred.';
+    } else {
+      const todayIso = new Date().toISOString().slice(0, 10);
+      if (dateOccurred > todayIso) {
+        nextErrors.dateOccurred = 'Date occurred cannot be in the future.';
+      }
+    }
+
+    const descCheck = validateTextRule('complaintDescription', description);
+    if (!descCheck.valid) {
+      nextErrors.description = descCheck.error;
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setFieldErrors(nextErrors);
+      return;
+    }
+
+    setFieldErrors({});
+    setSubmitting(true);
+    try {
+      const res = await fetch('/api/advocacy/complaints', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          category,
+          propertyReference: propCheck.cleanedText || propertyRef.trim(),
+          description: descCheck.cleanedText || description.trim(),
+          dateOccurred,
+          attachments,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setFormError(data?.error || 'Could not submit your complaint. Check your details and try again.');
+        return;
+      }
+
+      const created = submitComplaint({
+        category,
+        propertyReference: propCheck.cleanedText || propertyRef.trim(),
+        description: descCheck.cleanedText || description.trim(),
+        dateOccurred,
+        attachments,
+      });
+      setAcknowledgementRef(data?.complaint?.referenceId || created.referenceId);
+      setPropertyRef('');
+      setDateOccurred('');
+      setDescription('');
+      setAttachments([]);
+    } catch {
+      setFormError('Network error while logging your report. Please try again.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -202,6 +313,7 @@ export const AdvocacyPage: React.FC = () => {
               </p>
             </div>
 
+            <FormFeedbackBanner type="error" message={formError} />
             <FormFeedbackBanner
               type="success"
               message={
@@ -211,7 +323,7 @@ export const AdvocacyPage: React.FC = () => {
               }
             />
 
-            <form onSubmit={handleSubmit} className="space-y-4 text-xs">
+            <form onSubmit={handleSubmit} noValidate className="space-y-4 text-xs">
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">
                   Complaint Category *
@@ -234,12 +346,17 @@ export const AdvocacyPage: React.FC = () => {
                   </label>
                   <input
                     type="text"
-                    required
                     value={propertyRef}
-                    onChange={(e) => setPropertyRef(e.target.value)}
+                    onChange={(e) => {
+                      setPropertyRef(e.target.value);
+                      clearFieldError('propertyRef');
+                    }}
                     placeholder="e.g. SYN-LAG-1042 or Yaba Flat"
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#0509F9]"
+                    className={`w-full h-10 px-3 rounded-xl border text-sm focus:outline-none focus:border-[#0509F9] ${
+                      fieldErrors.propertyRef ? 'border-rose-400' : 'border-slate-200'
+                    }`}
                   />
+                  <FieldError message={fieldErrors.propertyRef} />
                 </div>
 
                 <div>
@@ -248,11 +365,17 @@ export const AdvocacyPage: React.FC = () => {
                   </label>
                   <input
                     type="date"
-                    required
+                    max={new Date().toISOString().slice(0, 10)}
                     value={dateOccurred}
-                    onChange={(e) => setDateOccurred(e.target.value)}
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#0509F9]"
+                    onChange={(e) => {
+                      setDateOccurred(e.target.value);
+                      clearFieldError('dateOccurred');
+                    }}
+                    className={`w-full h-10 px-3 rounded-xl border text-sm focus:outline-none focus:border-[#0509F9] ${
+                      fieldErrors.dateOccurred ? 'border-rose-400' : 'border-slate-200'
+                    }`}
                   />
+                  <FieldError message={fieldErrors.dateOccurred} />
                 </div>
               </div>
 
@@ -262,17 +385,22 @@ export const AdvocacyPage: React.FC = () => {
                 </label>
                 <textarea
                   rows={3}
-                  required
                   value={description}
-                  onChange={(e) => setDescription(e.target.value)}
+                  onChange={(e) => {
+                    setDescription(e.target.value);
+                    clearFieldError('description');
+                  }}
                   placeholder="Describe the repair, landlord, caretaker, or agent issue and any steps already taken..."
-                  className="w-full p-3 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#0509F9]"
+                  className={`w-full p-3 rounded-xl border text-sm focus:outline-none focus:border-[#0509F9] ${
+                    fieldErrors.description ? 'border-rose-400' : 'border-slate-200'
+                  }`}
                 />
+                <FieldError message={fieldErrors.description} />
               </div>
 
               <div>
                 <label className="block font-semibold text-slate-700 mb-1.5">
-                  Upload Photographs or Videos (Evidence Preview)
+                  Upload Photographs or Videos
                 </label>
                 <label className="flex flex-col items-center justify-center gap-1.5 p-4 rounded-xl border border-dashed border-slate-300 bg-[#F6F7FB] hover:border-[#0509F9] transition-colors cursor-pointer text-center">
                   <div className="flex items-center gap-2 text-[#0509F9] font-semibold">
@@ -280,17 +408,35 @@ export const AdvocacyPage: React.FC = () => {
                     <Video className="w-4 h-4" />
                     <span>Select Photos, Videos, or Documents</span>
                   </div>
-                  <span className="text-[11px] text-slate-500">
-                    Supports JPG, PNG, MP4, MOV, or PDF up to 6 files
-                  </span>
                   <input
                     type="file"
                     multiple
-                    accept="image/*,video/*,.pdf"
+                    disabled={uploadingFiles}
+                    accept=".jpg,.jpeg,.png,.webp,.mp4,.webm,.pdf,image/jpeg,image/png,image/webp,video/mp4,video/webm,application/pdf"
                     onChange={handleFileSelect}
                     className="hidden"
                   />
                 </label>
+
+                {uploadingFiles && (
+                  <div className="mt-2.5 rounded-xl border border-[#E6EAF2] bg-[#F8FAFD] px-3 py-2.5">
+                    <div className="flex items-center justify-between text-[12px] font-semibold text-[#0B1238]">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0509F9]" />
+                        Uploading evidence...
+                      </span>
+                      <span>{uploadProgress}%</span>
+                    </div>
+                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[#E3E8F5]">
+                      <div
+                        className="h-full rounded-full bg-[#0509F9] transition-all duration-150"
+                        style={{ width: `${uploadProgress}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <FieldError message={fieldErrors.attachments} />
 
                 {attachments.length > 0 && (
                   <div className="mt-2.5 grid grid-cols-2 sm:grid-cols-3 gap-2.5">
@@ -317,7 +463,9 @@ export const AdvocacyPage: React.FC = () => {
                         {att.kind === 'video' && att.previewUrl && (
                           <video
                             src={att.previewUrl}
+                            poster={att.thumbnailUrl}
                             controls
+                            playsInline
                             className="w-full h-24 bg-black object-cover"
                           />
                         )}
@@ -344,11 +492,12 @@ export const AdvocacyPage: React.FC = () => {
 
               <motion.button
                 type="submit"
+                disabled={submitting || uploadingFiles}
                 whileTap={{ scale: 0.97 }}
                 transition={SPRING_TACTILE}
-                className="w-full h-11 rounded-full bg-[#0509F9] text-white text-sm font-semibold hover:bg-[#0407d4] transition-colors cursor-pointer"
+                className="w-full h-11 rounded-full bg-[#0509F9] text-white text-sm font-semibold hover:bg-[#0407d4] disabled:opacity-60 transition-colors cursor-pointer"
               >
-                Report an Issue
+                {submitting ? 'Submitting...' : 'Report an Issue'}
               </motion.button>
             </form>
           </section>

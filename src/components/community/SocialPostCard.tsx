@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
@@ -16,8 +16,11 @@ import {
 import { SocialPost } from '../../types/syntonia';
 import { useSyntonia } from '../../context/SyntoniaContext';
 import { useMediaViewer } from '../../context/MediaViewerContext';
+import { useNavigationHistory } from '../../context/NavigationHistoryContext';
 import { ImageWithFallback } from '../common/ImageWithFallback';
 import { CollapsePanel, EASE_SMOOTH, SPRING_TACTILE } from '../common/MotionPrimitives';
+import { FieldError } from '../common/ValidationMessage';
+import { validateTextRule } from '../../utils/validation';
 
 interface SocialPostCardProps {
   post: SocialPost;
@@ -35,13 +38,17 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
     toggleLikePost,
     toggleRepostPost,
     toggleBookmarkPost,
+    sharePost,
     addCommentToPost,
     toggleFollowByUsername,
     isFollowingHandle,
   } = useSyntonia();
   const { openMediaViewer } = useMediaViewer();
+  const { captureHomeAnchor } = useNavigationHistory();
+  const articleRef = useRef<HTMLElement | null>(null);
   const [showComments, setShowComments] = useState(false);
   const [commentInput, setCommentInput] = useState('');
+  const [commentError, setCommentError] = useState('');
   const [shareFeedback, setShareFeedback] = useState(false);
   const navigate = useNavigate();
 
@@ -52,8 +59,25 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
     post.authorId === 'current-user';
   const isFollowingAuthor = isFollowingHandle(post.authorHandle) || Boolean(post.isFollowingAuthor);
   const profilePath = `/u/${encodeURIComponent(cleanUsername)}`;
+  const postDetailPath = `/post/${encodeURIComponent(post.id)}`;
 
-  const handleHashtagClick = (tag: string) => {
+  const openPostDetail = () => {
+    const selectedText = window.getSelection?.()?.toString();
+    if (selectedText) return;
+    captureHomeAnchor(post.id, articleRef.current);
+    navigate(postDetailPath);
+  };
+
+  const handleCardClick = (e: React.MouseEvent<HTMLElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('a, button, input, textarea, form, [data-no-post-nav="true"]')) {
+      return;
+    }
+    openPostDetail();
+  };
+
+  const handleHashtagClick = (tag: string, e: React.MouseEvent) => {
+    e.stopPropagation();
     if (onSelectHashtag) {
       onSelectHashtag(tag);
     } else {
@@ -61,16 +85,35 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
     }
   };
 
-  const handleShare = () => {
+  const handleShare = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const shareUrl = `${window.location.origin}${postDetailPath}`;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(shareUrl);
+      }
+    } catch {
+      // Clipboard may be restricted in non-HTTPS iframe previews; still record share
+    }
+    await sharePost(post.id);
     setShareFeedback(true);
     setTimeout(() => setShareFeedback(false), 1800);
   };
 
-  const handleCommentSubmit = (e: React.FormEvent) => {
+  const handleCommentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!commentInput.trim()) return;
-    addCommentToPost(post.id, commentInput);
-    setCommentInput('');
+    const check = validateTextRule('comment', commentInput);
+    if (!check.valid) {
+      setCommentError(check.error || 'Comment must contain at least 3 words.');
+      return;
+    }
+    setCommentError('');
+    try {
+      await addCommentToPost(post.id, check.cleanedText || commentInput.trim());
+      setCommentInput('');
+    } catch (err: any) {
+      setCommentError(err?.message || 'Unable to post comment.');
+    }
   };
 
   const galleryImages =
@@ -88,7 +131,7 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
           <button
             key={idx}
             type="button"
-            onClick={() => handleHashtagClick(part)}
+            onClick={(e) => handleHashtagClick(part, e)}
             className="text-[#0509F9] font-medium hover:underline cursor-pointer"
           >
             {part}
@@ -101,6 +144,7 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
           <Link
             key={idx}
             to={`/u/${encodeURIComponent(mentionUsername)}`}
+            onClick={(e) => e.stopPropagation()}
             className="text-[#0509F9] font-medium hover:underline"
           >
             {part}
@@ -112,10 +156,18 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
   };
 
   return (
-    <article className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-5 overflow-hidden">
+    <article
+      ref={articleRef}
+      onClick={handleCardClick}
+      className="bg-white border border-slate-200 hover:border-slate-300 rounded-xl p-3.5 sm:p-5 overflow-hidden cursor-pointer transition-colors"
+    >
       <div className="flex items-start gap-2.5 sm:gap-3">
         <Link
           to={profilePath}
+          onClick={(e) => {
+            e.stopPropagation();
+            captureHomeAnchor(post.id, articleRef.current);
+          }}
           aria-label={`View ${post.authorName} profile`}
           className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center text-xs font-bold shrink-0 hover:opacity-90 transition-opacity ${
             post.isOfficial ? 'bg-[#0509F9] text-white' : 'bg-[#0B1238] text-white'
@@ -130,6 +182,10 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
               <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                 <Link
                   to={profilePath}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    captureHomeAnchor(post.id, articleRef.current);
+                  }}
                   className="font-display font-semibold text-sm text-slate-900 hover:text-[#0509F9] truncate max-w-full"
                 >
                   {post.authorName}
@@ -139,12 +195,22 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
                 )}
                 <Link
                   to={profilePath}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    captureHomeAnchor(post.id, articleRef.current);
+                  }}
                   className="text-xs text-slate-500 hover:text-[#0509F9] truncate"
                 >
                   {post.authorHandle}
                 </Link>
                 <span className="text-xs text-slate-400" aria-hidden="true">·</span>
-                <span className="text-xs text-slate-500 shrink-0">{post.createdAt}</span>
+                <Link
+                  to={postDetailPath}
+                  onClick={() => captureHomeAnchor(post.id, articleRef.current)}
+                  className="text-xs text-slate-500 hover:text-[#0509F9] hover:underline shrink-0"
+                >
+                  {post.createdAt}
+                </Link>
               </div>
 
               <p className="text-[11px] sm:text-xs text-slate-500 mt-0.5 truncate">
@@ -158,7 +224,10 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
                 type="button"
                 whileTap={{ scale: 0.93 }}
                 transition={SPRING_TACTILE}
-                onClick={() => void toggleFollowByUsername(cleanUsername)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void toggleFollowByUsername(cleanUsername);
+                }}
                 className={`shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold transition-colors cursor-pointer ${
                   isFollowingAuthor
                     ? 'bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200'
@@ -206,7 +275,7 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
                 <button
                   key={tag}
                   type="button"
-                  onClick={() => handleHashtagClick(tag)}
+                  onClick={(e) => handleHashtagClick(tag, e)}
                   className="text-xs font-medium text-[#0509F9] hover:underline cursor-pointer"
                 >
                   {tag}
@@ -216,60 +285,67 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
           )}
 
           {galleryImages.length > 0 && (
-            <div className="mt-3 rounded-xl overflow-hidden border border-slate-200 bg-slate-100">
+            <div className="mt-3 rounded-xl overflow-hidden border border-slate-200 bg-slate-100 relative group">
               {galleryImages.length === 1 ? (
-                <button
-                  type="button"
-                  onClick={() =>
-                    openMediaViewer(
-                      galleryImages.map((url) => ({
-                        type: 'image',
-                        url,
-                        caption: post.mediaCaption,
-                        title: post.authorName,
-                      })),
-                      0
-                    )
-                  }
-                  aria-label="View post image full-screen"
-                  className="block w-full cursor-zoom-in relative group"
-                >
+                <div className="relative">
                   <ImageWithFallback
                     src={galleryImages[0]}
                     alt={post.mediaCaption || post.content.slice(0, 60)}
                     className="w-full max-h-72 object-cover group-hover:scale-[1.015] transition-transform duration-300"
                   />
-                  <span className="absolute bottom-2.5 right-2.5 w-8 h-8 rounded-full bg-slate-950/65 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openMediaViewer(
+                        galleryImages.map((url) => ({
+                          type: 'image',
+                          url,
+                          caption: post.mediaCaption,
+                          title: post.authorName,
+                        })),
+                        0
+                      );
+                    }}
+                    aria-label="View post image full-screen"
+                    className="absolute bottom-2.5 right-2.5 w-8 h-8 rounded-full bg-slate-950/65 hover:bg-slate-950 text-white flex items-center justify-center opacity-80 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity cursor-pointer"
+                  >
                     <Maximize2 className="w-3.5 h-3.5" />
-                  </span>
-                </button>
+                  </button>
+                </div>
               ) : (
-                <div className="grid grid-cols-2 gap-1 bg-white">
+                <div className="grid grid-cols-2 gap-1 bg-white relative">
                   {galleryImages.slice(0, 4).map((imgUrl, idx) => (
-                    <button
+                    <div
                       key={idx}
-                      type="button"
-                      onClick={() =>
-                        openMediaViewer(
-                          galleryImages.map((url) => ({
-                            type: 'image',
-                            url,
-                            caption: post.mediaCaption,
-                            title: post.authorName,
-                          })),
-                          idx
-                        )
-                      }
-                      aria-label={`View post photo ${idx + 1} full-screen`}
-                      className="aspect-[4/3] bg-slate-100 overflow-hidden cursor-zoom-in group relative"
+                      className="aspect-[4/3] bg-slate-100 overflow-hidden relative"
                     >
                       <ImageWithFallback
                         src={imgUrl}
                         alt={post.mediaCaption || `Post attachment ${idx + 1}`}
                         className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-300"
                       />
-                    </button>
+                    </div>
                   ))}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openMediaViewer(
+                        galleryImages.map((url) => ({
+                          type: 'image',
+                          url,
+                          caption: post.mediaCaption,
+                          title: post.authorName,
+                        })),
+                        0
+                      );
+                    }}
+                    aria-label="View post photos full-screen"
+                    className="absolute bottom-2.5 right-2.5 w-8 h-8 rounded-full bg-slate-950/65 hover:bg-slate-950 text-white flex items-center justify-center opacity-80 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity cursor-pointer"
+                  >
+                    <Maximize2 className="w-3.5 h-3.5" />
+                  </button>
                 </div>
               )}
               {post.mediaCaption && (
@@ -284,13 +360,21 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
             <div className="mt-3 rounded-xl overflow-hidden border border-slate-200 bg-black relative group">
               <video
                 src={post.mediaVideoUrl}
-                controls
+                poster={post.mediaVideoThumbnail}
+                preload="metadata"
+                muted
                 playsInline
-                className="w-full max-h-80"
+                className="w-full max-h-80 object-cover pointer-events-none"
               />
+              <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                <div className="w-12 h-12 rounded-full bg-[#0509F9]/90 text-white flex items-center justify-center shadow-md">
+                  <Play className="w-5 h-5 fill-white ml-0.5" />
+                </div>
+              </div>
               <button
                 type="button"
-                onClick={() =>
+                onClick={(e) => {
+                  e.stopPropagation();
                   openMediaViewer([
                     {
                       type: 'video',
@@ -298,8 +382,8 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
                       title: post.authorName,
                       caption: post.mediaVideoName || post.mediaCaption,
                     },
-                  ])
-                }
+                  ]);
+                }}
                 aria-label="Open video full-screen"
                 className="absolute top-2.5 right-2.5 w-8 h-8 rounded-full bg-slate-950/75 hover:bg-slate-950 text-white flex items-center justify-center transition-opacity cursor-pointer"
               >
@@ -314,22 +398,7 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
           )}
 
           {post.hasVideoPlaceholder && !post.mediaVideoUrl && (
-            <motion.button
-              type="button"
-              whileHover={{ scale: 1.005 }}
-              whileTap={{ scale: 0.99 }}
-              onClick={() =>
-                openMediaViewer([
-                  {
-                    type: 'video',
-                    title: `${post.authorName} · Community Clip`,
-                    caption: post.mediaCaption || post.content.slice(0, 90),
-                    duration: post.videoDuration,
-                  },
-                ])
-              }
-              className="mt-3 w-full text-left rounded-xl border border-slate-200 bg-[#0B1238] hover:bg-[#101A4F] text-white p-3.5 sm:p-5 flex items-center justify-between gap-3 transition-colors cursor-pointer"
-            >
+            <div className="mt-3 w-full text-left rounded-xl border border-slate-200 bg-[#0B1238] hover:bg-[#101A4F] text-white p-3.5 sm:p-5 flex items-center justify-between gap-3 transition-colors">
               <div className="flex items-center gap-3 min-w-0">
                 <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-[#0509F9] flex items-center justify-center shrink-0 shadow-sm">
                   <Play className="w-4 h-4 sm:w-5 sm:h-5 fill-white ml-0.5" />
@@ -337,12 +406,29 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
                 <div className="min-w-0">
                   <p className="text-xs sm:text-sm font-semibold truncate">Community Video Clip</p>
                   <p className="text-[11px] sm:text-xs text-slate-300 mt-0.5 line-clamp-2">
-                    Tap to preview · {post.videoDuration}
+                    Tap to open post & watch · {post.videoDuration}
                   </p>
                 </div>
               </div>
-              <Maximize2 className="w-4 h-4 text-slate-300 shrink-0" />
-            </motion.button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openMediaViewer([
+                    {
+                      type: 'video',
+                      title: `${post.authorName} · Community Clip`,
+                      caption: post.mediaCaption || post.content.slice(0, 90),
+                      duration: post.videoDuration,
+                    },
+                  ]);
+                }}
+                aria-label="Preview video clip"
+                className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center shrink-0 cursor-pointer"
+              >
+                <Maximize2 className="w-4 h-4 text-slate-200" />
+              </button>
+            </div>
           )}
 
           {/* Engagement Bar */}
@@ -351,7 +437,10 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
               type="button"
               whileTap={{ scale: 0.88 }}
               transition={SPRING_TACTILE}
-              onClick={() => toggleLikePost(post.id)}
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleLikePost(post.id);
+              }}
               className={`inline-flex items-center gap-1 sm:gap-1.5 py-1 px-1.5 sm:px-2 rounded-lg transition-colors cursor-pointer ${
                 post.isLiked
                   ? 'text-rose-600 bg-rose-50 font-semibold'
@@ -371,7 +460,10 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
             <motion.button
               type="button"
               whileTap={{ scale: 0.9 }}
-              onClick={() => setShowComments((v) => !v)}
+              onClick={(e) => {
+                e.stopPropagation();
+                setShowComments((v) => !v);
+              }}
               aria-expanded={showComments}
               className={`inline-flex items-center gap-1 sm:gap-1.5 py-1 px-1.5 sm:px-2 rounded-lg transition-colors cursor-pointer ${
                 showComments
@@ -387,7 +479,10 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
               type="button"
               whileTap={{ scale: 0.88 }}
               transition={SPRING_TACTILE}
-              onClick={() => toggleRepostPost(post.id)}
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleRepostPost(post.id);
+              }}
               className={`inline-flex items-center gap-1 sm:gap-1.5 py-1 px-1.5 sm:px-2 rounded-lg transition-colors cursor-pointer ${
                 post.isReposted
                   ? 'text-[#0509F9] bg-[#0509F9]/10 font-semibold'
@@ -411,7 +506,10 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
               type="button"
               whileTap={{ scale: 0.88 }}
               transition={SPRING_TACTILE}
-              onClick={() => toggleBookmarkPost(post.id)}
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleBookmarkPost(post.id);
+              }}
               aria-label="Bookmark post"
               className={`inline-flex items-center gap-1 sm:gap-1.5 py-1 px-1.5 sm:px-2 rounded-lg transition-colors cursor-pointer ${
                 post.isBookmarked
@@ -431,7 +529,7 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
             <motion.button
               type="button"
               whileTap={{ scale: 0.9 }}
-              onClick={handleShare}
+              onClick={(e) => void handleShare(e)}
               className="inline-flex items-center gap-1 sm:gap-1.5 py-1 px-1.5 sm:px-2 rounded-lg hover:bg-slate-100 hover:text-slate-800 transition-colors cursor-pointer"
             >
               <Share2 className="w-4 h-4" />
@@ -464,7 +562,11 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
           </div>
 
           <CollapsePanel isOpen={showComments}>
-            <div className="mt-3 pt-3 border-t border-slate-100 space-y-3">
+            <div
+              data-no-post-nav="true"
+              onClick={(e) => e.stopPropagation()}
+              className="mt-3 pt-3 border-t border-slate-100 space-y-3 cursor-default"
+            >
               {post.comments.length > 0 ? (
                 <div className="space-y-2.5">
                   {post.comments.map((comment) => {
@@ -499,30 +601,47 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
                             </Link>
                             <span className="text-slate-400">· {comment.createdAt}</span>
                           </div>
-                          <p className="mt-1 text-slate-700 leading-relaxed break-words">{comment.content}</p>
+                          <p className="mt-1 text-slate-700 leading-relaxed break-words">
+                            {comment.content || (comment.mediaImage ? '[Image attachment]' : '')}
+                          </p>
                         </div>
                       </motion.div>
                     );
                   })}
                 </div>
               ) : (
-                <p className="text-xs text-slate-500">No replies yet. Start the discussion.</p>
+                <p className="text-xs text-slate-500">No comments yet. Start the discussion.</p>
               )}
 
-              <form onSubmit={handleCommentSubmit} className="flex items-center gap-2">
-                <input
-                  type="text"
-                  value={commentInput}
-                  onChange={(e) => setCommentInput(e.target.value)}
-                  placeholder="Write a helpful reply..."
-                  className="flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-200 text-xs focus:outline-none focus:border-[#0509F9] transition-colors"
-                />
-                <button
-                  type="submit"
-                  className="h-9 px-3.5 rounded-lg bg-[#0509F9] text-white text-xs font-semibold hover:bg-[#0407d4] active:scale-95 transition-all cursor-pointer shrink-0"
+              <div className="flex items-center justify-between gap-2">
+                <Link
+                  to={postDetailPath}
+                  className="text-xs font-semibold text-[#0509F9] hover:underline"
                 >
-                  Reply
-                </button>
+                  Open full post & comment thread →
+                </Link>
+              </div>
+
+              <form onSubmit={(e) => void handleCommentSubmit(e)} className="space-y-1.5">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={commentInput}
+                    onChange={(e) => {
+                      setCommentInput(e.target.value);
+                      if (commentError) setCommentError('');
+                    }}
+                    placeholder="Write a helpful reply..."
+                    className="flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-200 text-xs focus:outline-none focus:border-[#0509F9] transition-colors"
+                  />
+                  <button
+                    type="submit"
+                    className="h-9 px-3.5 rounded-lg bg-[#0509F9] text-white text-xs font-semibold hover:bg-[#0407d4] active:scale-95 transition-all cursor-pointer shrink-0"
+                  >
+                    Reply
+                  </button>
+                </div>
+                <FieldError message={commentError} />
               </form>
             </div>
           </CollapsePanel>

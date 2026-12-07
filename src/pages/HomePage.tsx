@@ -12,6 +12,10 @@ import {
 } from 'lucide-react';
 import { useSyntonia } from '../context/SyntoniaContext';
 import {
+  useNavigationHistory,
+  useRestoreScrollOnReady,
+} from '../context/NavigationHistoryContext';
+import {
   DEMO_OPPORTUNITIES,
   DEMO_TRENDING_TOPICS,
   FEATURED_SPACE_ADS,
@@ -32,7 +36,12 @@ export const HomePage: React.FC = () => {
     refreshHomeFeed,
     isInitialFeedLoading,
   } = useSyntonia();
+  const { lastNavigationType } = useNavigationHistory();
   const prefersReduced = useReducedMotion();
+  const isReturningBack = lastNavigationType === 'POP';
+  const skipEntrance = Boolean(prefersReduced || isReturningBack);
+
+  useRestoreScrollOnReady(!isInitialFeedLoading);
 
   const approvedProperties = properties.filter((p) => p.approvalStatus === 'Approved');
   const nearYouProperties = approvedProperties.slice(0, 4);
@@ -55,9 +64,9 @@ export const HomePage: React.FC = () => {
             return (
               <motion.div
                 key={item.label}
-                initial={prefersReduced ? false : { opacity: 0, y: 8 }}
+                initial={skipEntrance ? false : { opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.2, delay: idx * 0.03, ease: EASE_SMOOTH }}
+                transition={{ duration: 0.2, delay: skipEntrance ? 0 : idx * 0.03, ease: EASE_SMOOTH }}
                 whileTap={{ scale: 0.96 }}
               >
                 <Link
@@ -102,9 +111,13 @@ export const HomePage: React.FC = () => {
               : nearYouProperties.map((property, idx) => (
                   <motion.div
                     key={property.id}
-                    initial={prefersReduced ? false : { opacity: 0, y: 10 }}
+                    initial={skipEntrance ? false : { opacity: 0, y: 10 }}
                     animate={{ opacity: 1, y: 0 }}
-                    transition={{ duration: 0.22, delay: idx * 0.04, ease: EASE_SMOOTH }}
+                    transition={{
+                      duration: 0.22,
+                      delay: skipEntrance ? 0 : idx * 0.04,
+                      ease: EASE_SMOOTH,
+                    }}
                   >
                     <PropertyCard property={property} />
                   </motion.div>
@@ -135,9 +148,13 @@ export const HomePage: React.FC = () => {
             {DEMO_TRENDING_TOPICS.slice(0, 6).map((topic, idx) => (
               <motion.div
                 key={topic.id}
-                initial={prefersReduced ? false : { opacity: 0, y: 8 }}
+                initial={skipEntrance ? false : { opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.2, delay: Math.min(idx * 0.03, 0.15), ease: EASE_SMOOTH }}
+                transition={{
+                  duration: 0.2,
+                  delay: skipEntrance ? 0 : Math.min(idx * 0.03, 0.15),
+                  ease: EASE_SMOOTH,
+                }}
                 whileTap={{ scale: 0.99 }}
               >
                 <Link
@@ -198,14 +215,15 @@ export const HomePage: React.FC = () => {
                 posts.map((post, idx) => (
                   <motion.div
                     key={post.id}
-                    initial={prefersReduced ? false : { opacity: 0, y: 10 }}
+                    id={`feed-post-${post.id}`}
+                    data-feed-post-id={post.id}
+                    initial={skipEntrance ? false : { opacity: 0, y: 10 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={{
                       duration: 0.22,
-                      delay: Math.min(idx * 0.04, 0.16),
+                      delay: skipEntrance ? 0 : Math.min(idx * 0.04, 0.16),
                       ease: EASE_SMOOTH,
                     }}
-                    className={idx >= 3 ? 'lg:hidden' : undefined}
                   >
                     <SocialPostCard post={post} />
                   </motion.div>

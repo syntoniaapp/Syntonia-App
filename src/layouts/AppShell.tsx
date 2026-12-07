@@ -22,6 +22,7 @@ import { GlobalBackButton } from '../components/common/GlobalBackButton';
 import { PageTransition, SPRING_TACTILE } from '../components/common/MotionPrimitives';
 import { NotificationDrawer } from '../components/notifications/NotificationDrawer';
 import { useSyntonia } from '../context/SyntoniaContext';
+import { useNavigationHistory } from '../context/NavigationHistoryContext';
 
 export const AppShell: React.FC = () => {
   const {
@@ -36,6 +37,7 @@ export const AppShell: React.FC = () => {
   const [notifDrawerOpen, setNotifDrawerOpen] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
+  const { lastNavigationType } = useNavigationHistory();
   const isApprovedPartner = partnerStatus === 'Approved';
   const isAdmin = accountType === 'admin';
   const isHome = location.pathname === '/';
@@ -213,8 +215,16 @@ export const AppShell: React.FC = () => {
               to="/profile"
               className="flex items-center gap-3 p-2.5 rounded-xl hover:bg-slate-50 transition-colors active:scale-[0.98]"
             >
-              <div className="w-9 h-9 rounded-full bg-[#0B1238] text-white flex items-center justify-center text-xs font-bold shrink-0">
-                {userInitials}
+              <div className="w-9 h-9 rounded-full bg-[#0B1238] text-white flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden">
+                {user.avatarUrl ? (
+                  <img
+                    src={user.avatarUrl}
+                    alt={user.fullName}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  userInitials
+                )}
               </div>
               <div className="min-w-0 flex-1">
                 <p className="text-sm font-semibold text-slate-900 truncate">{user.fullName}</p>
@@ -236,9 +246,9 @@ export const AppShell: React.FC = () => {
       </aside>
 
       {/* Main Content Area */}
-      <div className="flex-1 lg:pl-64 flex flex-col min-h-screen">
+      <div className="flex-1 lg:pl-64 flex flex-col min-h-screen min-w-0">
         {/* Sticky Top Header: Mobile shows Logo + Partner CTA + Messages + Notifications; Desktop preserves Global Search */}
-        <header className="sticky top-0 z-20 bg-white/95 backdrop-blur-md border-b border-slate-200 h-14 lg:h-16 px-3 sm:px-4 lg:px-8 flex items-center justify-between gap-2 sm:gap-4">
+        <header className="sticky top-0 z-20 bg-white/95 backdrop-blur-md border-b border-slate-200 h-14 lg:h-16 px-2.5 sm:px-4 lg:px-8 flex items-center justify-between gap-1.5 sm:gap-4">
           {/* Mobile Brand */}
           <div className="flex items-center lg:hidden shrink-0">
             <NavLink to="/" className="shrink-0 transition-transform active:scale-95">
@@ -268,10 +278,10 @@ export const AppShell: React.FC = () => {
           </form>
 
           {/* Header Actions */}
-          <div className="flex items-center gap-1 sm:gap-2.5 shrink-0 ml-auto lg:ml-0">
+          <div className="flex items-center gap-0.5 sm:gap-2.5 shrink-0 ml-auto lg:ml-0">
             <NavLink
               to={isAdmin ? '/admin' : isApprovedPartner ? '/partner-space' : '/partner'}
-              className={`inline-flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-full text-[11px] sm:text-xs font-semibold transition-all active:scale-95 whitespace-nowrap ${
+              className={`inline-flex items-center gap-1 sm:gap-1.5 px-2 sm:px-3.5 py-1.5 sm:py-2 rounded-full text-[11px] sm:text-xs font-semibold transition-all active:scale-95 whitespace-nowrap ${
                 isAdmin || isApprovedPartner
                   ? 'bg-[#EEF1FF] border border-[#0509F9]/30 text-[#0509F9] hover:bg-[#dfe5ff]'
                   : 'border border-slate-200 text-slate-700 hover:border-[#0509F9] hover:text-[#0509F9]'
@@ -296,13 +306,13 @@ export const AppShell: React.FC = () => {
             <NavLink
               to="/messages"
               aria-label="Messages"
-              className={`relative min-w-[38px] min-h-[38px] sm:min-w-[40px] sm:min-h-[40px] flex items-center justify-center rounded-full transition-all active:scale-90 ${
+              className={`relative min-w-[34px] min-h-[34px] sm:min-w-[40px] sm:min-h-[40px] flex items-center justify-center rounded-full transition-all active:scale-90 ${
                 location.pathname.startsWith('/messages')
                   ? 'bg-[#EEF1FF] text-[#0509F9]'
                   : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
               }`}
             >
-              <MessageSquare className="w-[19px] h-[19px]" />
+              <MessageSquare className="w-[18px] h-[18px] sm:w-[19px] sm:h-[19px]" />
               <AnimatePresence>
                 {unreadMessagesCount > 0 && (
                   <motion.span
@@ -311,7 +321,7 @@ export const AppShell: React.FC = () => {
                     animate={{ scale: 1, opacity: 1 }}
                     exit={{ scale: 0.6, opacity: 0 }}
                     transition={SPRING_TACTILE}
-                    className="absolute top-1 right-1 min-w-[16px] h-4 px-1 rounded-full bg-[#0509F9] text-white text-[10px] font-mono font-bold flex items-center justify-center tabular-nums"
+                    className="absolute top-0.5 right-0.5 sm:top-1 sm:right-1 min-w-[16px] h-4 px-1 rounded-full bg-[#0509F9] text-white text-[10px] font-mono font-bold flex items-center justify-center tabular-nums"
                   >
                     {unreadMessagesCount}
                   </motion.span>
@@ -325,13 +335,13 @@ export const AppShell: React.FC = () => {
               onClick={() => setNotifDrawerOpen(true)}
               aria-label="Open notifications panel"
               aria-expanded={notifDrawerOpen}
-              className={`relative min-w-[38px] min-h-[38px] sm:min-w-[40px] sm:min-h-[40px] flex items-center justify-center rounded-full transition-colors cursor-pointer ${
+              className={`relative min-w-[34px] min-h-[34px] sm:min-w-[40px] sm:min-h-[40px] flex items-center justify-center rounded-full transition-colors cursor-pointer ${
                 notifDrawerOpen || location.pathname.startsWith('/notifications')
                   ? 'bg-[#EEF1FF] text-[#0509F9]'
                   : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
               }`}
             >
-              <Bell className="w-[19px] h-[19px]" />
+              <Bell className="w-[18px] h-[18px] sm:w-[19px] sm:h-[19px]" />
               <AnimatePresence>
                 {unreadNotificationsCount > 0 && (
                   <motion.span
@@ -353,8 +363,20 @@ export const AppShell: React.FC = () => {
               aria-label={isDemoAuthenticated ? 'Open Profile' : 'Sign In'}
               className="hidden lg:flex items-center gap-2 pl-1.5 pr-2.5 py-1 rounded-full hover:bg-slate-100 transition-all active:scale-95"
             >
-              <div className="w-8 h-8 rounded-full bg-[#0B1238] text-white flex items-center justify-center text-xs font-bold">
-                {isDemoAuthenticated ? userInitials : <User className="w-4 h-4" />}
+              <div className="w-8 h-8 rounded-full bg-[#0B1238] text-white flex items-center justify-center text-xs font-bold overflow-hidden">
+                {isDemoAuthenticated ? (
+                  user.avatarUrl ? (
+                    <img
+                      src={user.avatarUrl}
+                      alt={user.fullName}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    userInitials
+                  )
+                ) : (
+                  <User className="w-4 h-4" />
+                )}
               </div>
               <span className="hidden xl:inline text-xs font-semibold text-slate-800 whitespace-nowrap">
                 {isDemoAuthenticated ? user.fullName.split(' ')[0] : 'Sign In'}
@@ -371,7 +393,7 @@ export const AppShell: React.FC = () => {
                 <GlobalBackButton />
               </div>
             )}
-            <PageTransition routeKey={location.pathname}>
+            <PageTransition routeKey={location.pathname} instant={lastNavigationType === 'POP'}>
               <Outlet />
             </PageTransition>
           </div>

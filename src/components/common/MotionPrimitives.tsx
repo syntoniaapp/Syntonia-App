@@ -1,6 +1,6 @@
 import React, { useEffect } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { AlertCircle, CheckCircle2 } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Info } from 'lucide-react';
 
 export const EASE_SMOOTH: [number, number, number, number] = [0.16, 1, 0.3, 1];
 export const DURATION_FAST = 0.16;
@@ -15,11 +15,20 @@ export const SPRING_TACTILE = {
 
 interface PageTransitionProps {
   routeKey: string;
+  instant?: boolean;
   children: React.ReactNode;
 }
 
-export const PageTransition: React.FC<PageTransitionProps> = ({ routeKey, children }) => {
+export const PageTransition: React.FC<PageTransitionProps> = ({
+  routeKey,
+  instant = false,
+  children,
+}) => {
   const prefersReduced = useReducedMotion();
+
+  if (instant) {
+    return <div key={routeKey}>{children}</div>;
+  }
 
   return (
     <motion.div
@@ -207,7 +216,7 @@ export const CollapsePanel: React.FC<CollapsePanelProps> = ({
 };
 
 interface FormFeedbackBannerProps {
-  type: 'error' | 'success';
+  type: 'error' | 'success' | 'info';
   message: string | null | undefined;
   className?: string;
 }
@@ -219,6 +228,13 @@ export const FormFeedbackBanner: React.FC<FormFeedbackBannerProps> = ({
 }) => {
   const prefersReduced = useReducedMotion();
 
+  const styleClass =
+    type === 'error'
+      ? 'bg-rose-50 border-rose-200 text-rose-800'
+      : type === 'success'
+        ? 'bg-emerald-50 border-emerald-200 text-emerald-900 font-medium'
+        : 'bg-[#EEF1FF] border-[#0509F9]/25 text-[#0B1238]';
+
   return (
     <AnimatePresence>
       {message && (
@@ -228,16 +244,14 @@ export const FormFeedbackBanner: React.FC<FormFeedbackBannerProps> = ({
           animate={prefersReduced ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
           exit={prefersReduced ? { opacity: 0 } : { opacity: 0, y: -4, scale: 0.99 }}
           transition={{ duration: DURATION_FAST, ease: EASE_SMOOTH }}
-          className={`p-3 rounded-xl border text-xs flex items-start gap-2 ${
-            type === 'error'
-              ? 'bg-rose-50 border-rose-200 text-rose-800'
-              : 'bg-emerald-50 border-emerald-200 text-emerald-900 font-medium'
-          } ${className}`}
+          className={`p-3.5 rounded-xl border text-xs leading-relaxed flex items-start gap-2.5 ${styleClass} ${className}`}
         >
           {type === 'error' ? (
             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
-          ) : (
+          ) : type === 'success' ? (
             <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700" />
+          ) : (
+            <Info className="w-4 h-4 shrink-0 mt-0.5 text-[#0509F9]" />
           )}
           <span>{message}</span>
         </motion.div>

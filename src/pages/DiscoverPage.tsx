@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { useSyntonia } from '../context/SyntoniaContext';
 import { DEMO_OPPORTUNITIES, DEMO_TRENDING_TOPICS } from '../data/communityData';
+import { rankSuggestedAccountsByInterests } from '../services/onboardingService';
 import { OpportunityItem } from '../types/syntonia';
 import { ImageWithFallback } from '../components/common/ImageWithFallback';
 import { SocialPostCard } from '../components/community/SocialPostCard';
@@ -63,11 +64,19 @@ const TRENDING_TAGS = [
 
 export const DiscoverPage: React.FC = () => {
   const {
+    user,
     posts,
     suggestedAccounts,
     toggleFollowByUsername,
     isFollowingHandle,
   } = useSyntonia();
+
+  const orderedSuggestedAccounts = useMemo(() => {
+    if (!user.interests || user.interests.length === 0) {
+      return suggestedAccounts;
+    }
+    return rankSuggestedAccountsByInterests(suggestedAccounts, user.interests);
+  }, [suggestedAccounts, user.interests]);
   const [searchParams, setSearchParams] = useSearchParams();
   const selectedTag = searchParams.get('tag') || '';
   const searchQuery = (searchParams.get('q') || '').trim();
@@ -810,11 +819,18 @@ export const DiscoverPage: React.FC = () => {
 
           {/* Right: Suggested Accounts */}
           <aside className="lg:col-span-4 bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
-            <h2 className="font-display font-bold text-base text-[#0B1238]">
-              Suggested Accounts
-            </h2>
+            <div>
+              <h2 className="font-display font-bold text-base text-[#0B1238]">
+                Suggested Accounts
+              </h2>
+              {user.interests && user.interests.length > 0 && (
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Personalised from your interests
+                </p>
+              )}
+            </div>
             <div className="space-y-3.5">
-              {suggestedAccounts.map((acc) => (
+              {orderedSuggestedAccounts.map((acc) => (
                 <div
                   key={acc.id}
                   className="flex items-start justify-between gap-3 pb-3.5 border-b border-slate-100 last:border-b-0 last:pb-0"

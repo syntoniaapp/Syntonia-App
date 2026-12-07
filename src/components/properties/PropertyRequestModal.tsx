@@ -21,6 +21,13 @@ import {
   EASE_SMOOTH,
   FormFeedbackBanner,
 } from '../common/MotionPrimitives';
+import {
+  sanitizeNumericInput,
+  validateNumberRule,
+  validatePhoneNumber,
+  validateTextRule,
+} from '../../utils/validation';
+import { FieldError } from '../common/ValidationMessage';
 
 interface PropertyRequestModalProps {
   isOpen: boolean;
@@ -91,12 +98,33 @@ export const PropertyRequestModal: React.FC<PropertyRequestModalProps> = ({
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<{
+    preferredCity?: string;
+    preferredArea?: string;
+    budget?: string;
+    bedrooms?: string;
+    bathrooms?: string;
+    guestsCount?: string;
+    dates?: string;
+    additionalRequirements?: string;
+    requesterPhone?: string;
+  }>({});
   const [submittedRecord, setSubmittedRecord] = useState<PropertyRequestRecord | null>(null);
   const [confirmationMessage, setConfirmationMessage] = useState<string | null>(null);
 
   const isResidential = propertyType === 'Apartment' || propertyType === 'Other';
   const isCommercial = propertyType === 'Office' || propertyType === 'Shop';
   const isShortlet = propertyType === 'Shortlet';
+
+  const clearFieldError = (key: keyof typeof fieldErrors) => {
+    setFieldErrors((prev) => {
+      if (!prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    if (error) setError(null);
+  };
 
   const toggleFacility = (label: string) => {
     setFacilities((prev) =>
@@ -107,6 +135,7 @@ export const PropertyRequestModal: React.FC<PropertyRequestModalProps> = ({
   const handlePropertyTypeChange = (nextType: PropertyRequestType) => {
     setPropertyType(nextType);
     setFacilities([]);
+    setFieldErrors({});
     if (nextType === 'Shortlet') {
       setPaymentPeriod('daily');
     } else if (paymentPeriod === 'daily') {
@@ -118,35 +147,82 @@ export const PropertyRequestModal: React.FC<PropertyRequestModalProps> = ({
     e.preventDefault();
     setError(null);
 
-    if (!preferredState || !preferredCity.trim() || !preferredArea.trim()) {
-      setError('Please enter your preferred State, City/Town, and Area/Neighbourhood.');
+    const nextErrors: typeof fieldErrors = {};
+
+    const cityCheck = validateTextRule('locationText', preferredCity);
+    if (!cityCheck.valid) {
+      nextErrors.preferredCity = 'Enter your preferred city or town.';
+    }
+
+    const areaCheck = validateTextRule('locationText', preferredArea);
+    if (!areaCheck.valid) {
+      nextErrors.preferredArea = 'Enter your preferred area or neighbourhood.';
+    }
+
+    const hasMin = Boolean(budgetMin.trim());
+    const hasMax = Boolean(budgetMax.trim());
+    let minVal = 0;
+    let maxVal = 0;
+
+    if (!hasMin && !hasMax) {
+      nextErrors.budget = 'Enter your minimum or maximum budget.';
+    } else {
+      if (hasMin) {
+        const minCheck = validateNumberRule('budget', budgetMin, { customLabel: 'Minimum budget' });
+        if (!minCheck.valid) {
+          nextErrors.budget = minCheck.error;
+        } else {
+          minVal = minCheck.value ?? 0;
+        }
+      }
+      if (hasMax) {
+        const maxCheck = validateNumberRule('budget', budgetMax, { customLabel: 'Maximum budget' });
+        if (!maxCheck.valid && !nextErrors.budget) {
+          nextErrors.budget = maxCheck.error;
+        } else {
+          maxVal = maxCheck.value ?? 0;
+        }
+      }
+      if (!nextErrors.budget && minVal > 0 && maxVal > 0 && minVal > maxVal) {
+        nextErrors.budget = 'Minimum budget cannot exceed maximum budget.';
+      }
+    }
+
+    if (isResidential) {
+      const bedCheck = validateNumberRule('bedrooms', bedrooms || '0');
+      if (!bedCheck.valid) nextErrors.bedrooms = bedCheck.error;
+      const bathCheck = validateNumberRule('bathrooms', bathrooms || '0');
+      if (!bathCheck.valid) nextErrors.bathrooms = bathCheck.error;
+    }
+
+    if (isShortlet) {
+      const guestCheck = validateNumberRule('guestsCount', guestsCount || '1');
+      if (!guestCheck.valid) nextErrors.guestsCount = guestCheck.error;
+      if (checkInDate && checkOutDate && checkOutDate <= checkInDate) {
+        nextErrors.dates = 'Check-out date must be after the check-in date.';
+      }
+    }
+
+    const reqCheck = validateTextRule('propertyRequestRequirements', additionalRequirements, {
+      overrideRequired: true,
+    });
+    if (!reqCheck.valid) {
+      nextErrors.additionalRequirements = reqCheck.error;
+    }
+
+    const phoneRequired =
+      preferredContactMethod === 'Phone call' || preferredContactMethod === 'WhatsApp';
+    const phoneCheck = validatePhoneNumber(requesterPhone, phoneRequired);
+    if (!phoneCheck.valid) {
+      nextErrors.requesterPhone = phoneCheck.error;
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setFieldErrors(nextErrors);
       return;
     }
 
-    const minVal = Number(budgetMin || 0);
-    const maxVal = Number(budgetMax || 0);
-    if (minVal <= 0 && maxVal <= 0) {
-      setError('Please enter your minimum or maximum budget.');
-      return;
-    }
-    if (minVal > 0 && maxVal > 0 && minVal > maxVal) {
-      setError('Minimum budget cannot exceed maximum budget.');
-      return;
-    }
-
-    if (!additionalRequirements.trim()) {
-      setError('Please describe the property and requirements you are looking for.');
-      return;
-    }
-
-    if (
-      (preferredContactMethod === 'Phone call' || preferredContactMethod === 'WhatsApp') &&
-      !requesterPhone.trim()
-    ) {
-      setError('Please confirm your contact phone number for your chosen contact method.');
-      return;
-    }
-
+    setFieldErrors({});
     const specifications = isShortlet
       ? {
           checkInDate: checkInDate || undefined,
@@ -162,8 +238,8 @@ export const PropertyRequestModal: React.FC<PropertyRequestModalProps> = ({
             facilities,
           }
         : {
-            bedrooms: Number(bedrooms || 1),
-            bathrooms: Number(bathrooms || 1),
+            bedrooms: Number(bedrooms || 0),
+            bathrooms: Number(bathrooms || 0),
             furnishing,
             parkingRequirement,
             facilities,
@@ -174,16 +250,16 @@ export const PropertyRequestModal: React.FC<PropertyRequestModalProps> = ({
       const result = await submitPropertyRequest({
         propertyType,
         preferredState,
-        preferredCity: preferredCity.trim(),
-        preferredArea: preferredArea.trim(),
+        preferredCity: cityCheck.cleanedText || preferredCity.trim(),
+        preferredArea: areaCheck.cleanedText || preferredArea.trim(),
         preferredStreetsOrLandmarks: preferredStreetsOrLandmarks.trim() || undefined,
         budgetMin: minVal,
         budgetMax: maxVal,
         currency,
         paymentPeriod,
         specifications,
-        additionalRequirements: additionalRequirements.trim(),
-        requesterPhone: requesterPhone.trim(),
+        additionalRequirements: reqCheck.cleanedText || additionalRequirements.trim(),
+        requesterPhone: phoneCheck.cleanedText || requesterPhone.trim(),
         preferredContactMethod,
       });
       setSubmittedRecord(result.request);
@@ -292,6 +368,7 @@ export const PropertyRequestModal: React.FC<PropertyRequestModalProps> = ({
             exit={{ opacity: 0 }}
             transition={{ duration: 0.16 }}
             onSubmit={handleSubmit}
+            noValidate
             className="space-y-5 text-xs"
           >
             <FormFeedbackBanner type="error" message={error} />
@@ -341,23 +418,33 @@ export const PropertyRequestModal: React.FC<PropertyRequestModalProps> = ({
                   <label className="block text-slate-600 mb-1">City / Town *</label>
                   <input
                     type="text"
-                    required
                     value={preferredCity}
-                    onChange={(e) => setPreferredCity(e.target.value)}
+                    onChange={(e) => {
+                      setPreferredCity(e.target.value);
+                      clearFieldError('preferredCity');
+                    }}
                     placeholder="e.g. Lagos, Lekki, Abuja, Abeokuta"
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                    className={`w-full h-10 px-3 rounded-xl border text-sm ${
+                      fieldErrors.preferredCity ? 'border-rose-400' : 'border-slate-200'
+                    }`}
                   />
+                  <FieldError message={fieldErrors.preferredCity} />
                 </div>
                 <div>
                   <label className="block text-slate-600 mb-1">Area / Neighbourhood *</label>
                   <input
                     type="text"
-                    required
                     value={preferredArea}
-                    onChange={(e) => setPreferredArea(e.target.value)}
+                    onChange={(e) => {
+                      setPreferredArea(e.target.value);
+                      clearFieldError('preferredArea');
+                    }}
                     placeholder="e.g. Yaba, Lekki Phase 1, Wuse II"
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                    className={`w-full h-10 px-3 rounded-xl border text-sm ${
+                      fieldErrors.preferredArea ? 'border-rose-400' : 'border-slate-200'
+                    }`}
                   />
+                  <FieldError message={fieldErrors.preferredArea} />
                 </div>
                 <div>
                   <label className="block text-slate-600 mb-1">
@@ -381,23 +468,33 @@ export const PropertyRequestModal: React.FC<PropertyRequestModalProps> = ({
                 <div>
                   <label className="block text-slate-600 mb-1">Minimum Budget</label>
                   <input
-                    type="number"
-                    min={0}
+                    type="text"
+                    inputMode="numeric"
                     value={budgetMin}
-                    onChange={(e) => setBudgetMin(e.target.value)}
+                    onChange={(e) => {
+                      setBudgetMin(sanitizeNumericInput(e.target.value));
+                      clearFieldError('budget');
+                    }}
                     placeholder="e.g. 1500000"
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm tabular-nums"
+                    className={`w-full h-10 px-3 rounded-xl border text-sm tabular-nums ${
+                      fieldErrors.budget ? 'border-rose-400' : 'border-slate-200'
+                    }`}
                   />
                 </div>
                 <div>
                   <label className="block text-slate-600 mb-1">Maximum Budget</label>
                   <input
-                    type="number"
-                    min={0}
+                    type="text"
+                    inputMode="numeric"
                     value={budgetMax}
-                    onChange={(e) => setBudgetMax(e.target.value)}
+                    onChange={(e) => {
+                      setBudgetMax(sanitizeNumericInput(e.target.value));
+                      clearFieldError('budget');
+                    }}
                     placeholder="e.g. 3000000"
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm tabular-nums"
+                    className={`w-full h-10 px-3 rounded-xl border text-sm tabular-nums ${
+                      fieldErrors.budget ? 'border-rose-400' : 'border-slate-200'
+                    }`}
                   />
                 </div>
                 <div>
@@ -426,6 +523,7 @@ export const PropertyRequestModal: React.FC<PropertyRequestModalProps> = ({
                   </select>
                 </div>
               </div>
+              <FieldError message={fieldErrors.budget} />
             </div>
 
             {/* 4. Dynamic Property Specifications (Shown ONLY when relevant to selected type) */}
@@ -448,22 +546,30 @@ export const PropertyRequestModal: React.FC<PropertyRequestModalProps> = ({
                     <div>
                       <label className="block text-slate-600 mb-1">Bedrooms</label>
                       <input
-                        type="number"
-                        min={0}
+                        type="text"
+                        inputMode="numeric"
                         value={bedrooms}
-                        onChange={(e) => setBedrooms(e.target.value)}
+                        onChange={(e) => {
+                          setBedrooms(sanitizeNumericInput(e.target.value));
+                          clearFieldError('bedrooms');
+                        }}
                         className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-sm tabular-nums"
                       />
+                      <FieldError message={fieldErrors.bedrooms} />
                     </div>
                     <div>
                       <label className="block text-slate-600 mb-1">Bathrooms</label>
                       <input
-                        type="number"
-                        min={0}
+                        type="text"
+                        inputMode="numeric"
                         value={bathrooms}
-                        onChange={(e) => setBathrooms(e.target.value)}
+                        onChange={(e) => {
+                          setBathrooms(sanitizeNumericInput(e.target.value));
+                          clearFieldError('bathrooms');
+                        }}
                         className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-sm tabular-nums"
                       />
+                      <FieldError message={fieldErrors.bathrooms} />
                     </div>
                     <div>
                       <label className="block text-slate-600 mb-1">Furnishing</label>
@@ -608,7 +714,10 @@ export const PropertyRequestModal: React.FC<PropertyRequestModalProps> = ({
                       <input
                         type="date"
                         value={checkInDate}
-                        onChange={(e) => setCheckInDate(e.target.value)}
+                        onChange={(e) => {
+                          setCheckInDate(e.target.value);
+                          clearFieldError('dates');
+                        }}
                         className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-sm"
                       />
                     </div>
@@ -617,21 +726,29 @@ export const PropertyRequestModal: React.FC<PropertyRequestModalProps> = ({
                       <input
                         type="date"
                         value={checkOutDate}
-                        onChange={(e) => setCheckOutDate(e.target.value)}
+                        onChange={(e) => {
+                          setCheckOutDate(e.target.value);
+                          clearFieldError('dates');
+                        }}
                         className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-sm"
                       />
                     </div>
                     <div>
                       <label className="block text-slate-600 mb-1">Number of Guests</label>
                       <input
-                        type="number"
-                        min={1}
+                        type="text"
+                        inputMode="numeric"
                         value={guestsCount}
-                        onChange={(e) => setGuestsCount(e.target.value)}
+                        onChange={(e) => {
+                          setGuestsCount(sanitizeNumericInput(e.target.value));
+                          clearFieldError('guestsCount');
+                        }}
                         className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-sm tabular-nums"
                       />
+                      <FieldError message={fieldErrors.guestsCount} />
                     </div>
                   </div>
+                  <FieldError message={fieldErrors.dates} />
 
                   <div>
                     <label className="block text-slate-600 mb-1">Other Stay Preferences</label>
@@ -655,12 +772,17 @@ export const PropertyRequestModal: React.FC<PropertyRequestModalProps> = ({
               </label>
               <textarea
                 rows={4}
-                required
                 value={additionalRequirements}
-                onChange={(e) => setAdditionalRequirements(e.target.value)}
+                onChange={(e) => {
+                  setAdditionalRequirements(e.target.value);
+                  clearFieldError('additionalRequirements');
+                }}
                 placeholder="Describe the property you're looking for. Include any additional requirements that will help us find the right property for you."
-                className="w-full p-3 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#0509F9]"
+                className={`w-full p-3 rounded-xl border text-sm focus:outline-none focus:border-[#0509F9] ${
+                  fieldErrors.additionalRequirements ? 'border-rose-400' : 'border-slate-200'
+                }`}
               />
+              <FieldError message={fieldErrors.additionalRequirements} />
             </div>
 
             {/* 6. Contact Information */}
@@ -687,10 +809,16 @@ export const PropertyRequestModal: React.FC<PropertyRequestModalProps> = ({
                   <input
                     type="tel"
                     value={requesterPhone}
-                    onChange={(e) => setRequesterPhone(e.target.value)}
+                    onChange={(e) => {
+                      setRequesterPhone(e.target.value.replace(/[^\d+\s()-]/g, ''));
+                      clearFieldError('requesterPhone');
+                    }}
                     placeholder="e.g. 0803 555 0142"
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+                    className={`w-full h-10 px-3 rounded-xl border bg-white text-sm ${
+                      fieldErrors.requesterPhone ? 'border-rose-400' : 'border-slate-200'
+                    }`}
                   />
+                  <FieldError message={fieldErrors.requesterPhone} />
                 </div>
                 <div className="sm:col-span-2">
                   <label className="block text-slate-600 mb-1">Preferred Contact Method</label>
@@ -705,7 +833,10 @@ export const PropertyRequestModal: React.FC<PropertyRequestModalProps> = ({
                       <button
                         key={method}
                         type="button"
-                        onClick={() => setPreferredContactMethod(method)}
+                        onClick={() => {
+                          setPreferredContactMethod(method);
+                          clearFieldError('requesterPhone');
+                        }}
                         className={`py-2 px-3 rounded-xl border text-xs font-semibold cursor-pointer transition-colors ${
                           preferredContactMethod === method
                             ? 'bg-[#0B1238] border-[#0B1238] text-white'

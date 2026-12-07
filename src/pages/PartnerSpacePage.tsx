@@ -6,7 +6,6 @@ import {
   ClipboardList,
   Edit3,
   FileSearch,
-  Image as ImageIcon,
   Lock,
   MapPin,
   Plus,
@@ -36,6 +35,14 @@ import {
   SPRING_TACTILE,
 } from '../components/common/MotionPrimitives';
 import { RequestListSkeleton } from '../components/common/Skeletons';
+import { VALIDATION_CONFIG } from '../config/validationConfig';
+import {
+  sanitizeNumericInput,
+  validateNumberRule,
+  validateTextRule,
+} from '../utils/validation';
+import { FieldError } from '../components/common/ValidationMessage';
+import { PropertyImageManager } from '../components/common/MediaUploaders';
 
 const SAMPLE_DEMO_GALLERY: PropertyGalleryItem[] = [
   { id: 'sg-1', url: '/src/assets/images/lagos_apartment_living_1796466980891.jpg', caption: 'Living Area' },
@@ -147,6 +154,14 @@ export const PartnerSpacePage: React.FC = () => {
   const [editingListing, setEditingListing] = useState<PropertyListing | null>(null);
   const [form, setForm] = useState<ListingFormState>(EMPTY_FORM);
   const [formError, setFormError] = useState<string | null>(null);
+  const [formFieldErrors, setFormFieldErrors] = useState<{
+    title?: string;
+    city?: string;
+    neighbourhood?: string;
+    priceNaira?: string;
+    description?: string;
+    images?: string;
+  }>({});
   const [saving, setSaving] = useState(false);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -173,7 +188,36 @@ export const PartnerSpacePage: React.FC = () => {
     images: [],
   });
   const [matchError, setMatchError] = useState<string | null>(null);
+  const [matchFieldErrors, setMatchFieldErrors] = useState<{
+    propertyTitle?: string;
+    city?: string;
+    neighbourhood?: string;
+    priceNaira?: string;
+    description?: string;
+    images?: string;
+    notesToAdmin?: string;
+  }>({});
   const [submittingMatch, setSubmittingMatch] = useState(false);
+
+  const clearFormFieldError = (key: keyof typeof formFieldErrors) => {
+    setFormFieldErrors((prev) => {
+      if (!prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    if (formError) setFormError(null);
+  };
+
+  const clearMatchFieldError = (key: keyof typeof matchFieldErrors) => {
+    setMatchFieldErrors((prev) => {
+      if (!prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    if (matchError) setMatchError(null);
+  };
 
   const isApprovedPartner = partnerStatus === 'Approved';
 
@@ -222,6 +266,7 @@ export const PartnerSpacePage: React.FC = () => {
     setEditingListing(null);
     setForm(EMPTY_FORM);
     setFormError(null);
+    setFormFieldErrors({});
     setShowModal(true);
   };
 
@@ -249,128 +294,72 @@ export const PartnerSpacePage: React.FC = () => {
       images: listing.images,
     });
     setFormError(null);
+    setFormFieldErrors({});
     setShowModal(true);
-  };
-
-  const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []);
-    if (files.length === 0) return;
-    setFormError(null);
-
-    Promise.all(
-      files.map(
-        (file, idx) =>
-          new Promise<PropertyGalleryItem>((resolve) => {
-            const reader = new FileReader();
-            reader.onload = () =>
-              resolve({
-                id: `up-${Date.now()}-${idx}`,
-                url: typeof reader.result === 'string' ? reader.result : '',
-                caption: file.name.replace(/\.[^/.]+$/, ''),
-              });
-            reader.readAsDataURL(file);
-          })
-      )
-    ).then((loaded) => {
-      const valid = loaded.filter((item) => item.url);
-      setForm((prev) => ({
-        ...prev,
-        images: [...prev.images, ...valid].slice(0, 10),
-      }));
-    });
-    e.target.value = '';
-  };
-
-  const handleMatchPhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []);
-    if (files.length === 0) return;
-    setMatchError(null);
-
-    Promise.all(
-      files.map(
-        (file, idx) =>
-          new Promise<PropertyGalleryItem>((resolve) => {
-            const reader = new FileReader();
-            reader.onload = () =>
-              resolve({
-                id: `mup-${Date.now()}-${idx}`,
-                url: typeof reader.result === 'string' ? reader.result : '',
-                caption: file.name.replace(/\.[^/.]+$/, ''),
-              });
-            reader.readAsDataURL(file);
-          })
-      )
-    ).then((loaded) => {
-      const valid = loaded.filter((item) => item.url);
-      setMatchForm((prev) => ({
-        ...prev,
-        images: [...prev.images, ...valid].slice(0, 10),
-      }));
-    });
-    e.target.value = '';
   };
 
   const handleSaveListing = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
 
-    if (form.images.length < 5 || form.images.length > 10) {
-      setFormError('Syntonía requires between 5 and 10 property photographs per listing.');
+    const nextErrors: typeof formFieldErrors = {};
+
+    const titleCheck = validateTextRule('propertyTitle', form.title);
+    if (!titleCheck.valid) nextErrors.title = titleCheck.error;
+
+    const cityCheck = validateTextRule('locationText', form.city);
+    if (!cityCheck.valid) nextErrors.city = 'Enter a valid city or town.';
+
+    const hoodCheck = validateTextRule('locationText', form.neighbourhood);
+    if (!hoodCheck.valid) nextErrors.neighbourhood = 'Enter a valid neighbourhood.';
+
+    const priceCheck = validateNumberRule('propertyPrice', form.priceNaira);
+    if (!priceCheck.valid) nextErrors.priceNaira = priceCheck.error;
+
+    const descCheck = validateTextRule('propertyDescription', form.description);
+    if (!descCheck.valid) nextErrors.description = descCheck.error;
+
+    const minImages = VALIDATION_CONFIG.media.propertyImage.minCount ?? 5;
+    const maxImages = VALIDATION_CONFIG.media.propertyImage.maxCount;
+    if (form.images.length < minImages || form.images.length > maxImages) {
+      nextErrors.images = `Upload between ${minImages} and ${maxImages} property photographs.`;
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setFormFieldErrors(nextErrors);
       return;
     }
 
-    if (!form.title.trim() || !form.neighbourhood.trim() || !form.priceNaira) {
-      setFormError('Complete the property title, neighbourhood, and rental price.');
-      return;
-    }
-
+    setFormFieldErrors({});
     setSaving(true);
     try {
+      const payloadData = {
+        title: titleCheck.cleanedText || form.title.trim(),
+        category: form.category,
+        propertyType: form.propertyType,
+        state: form.state,
+        city: cityCheck.cleanedText || form.city.trim(),
+        neighbourhood: hoodCheck.cleanedText || form.neighbourhood.trim(),
+        addressDescription: form.addressDescription.trim() || form.neighbourhood.trim(),
+        priceNaira: priceCheck.value ?? Number(form.priceNaira),
+        duration: form.duration,
+        bedrooms: Number(form.bedrooms),
+        bathrooms: Number(form.bathrooms),
+        toilets: Number(form.toilets),
+        parkingSpaces: Number(form.parkingSpaces),
+        furnishing: form.furnishing,
+        electricityInfo: form.electricityInfo.trim(),
+        waterSupply: form.waterSupply.trim(),
+        securityInfo: form.securityInfo.trim(),
+        description: descCheck.cleanedText || form.description.trim(),
+        images: form.images,
+      };
+
       if (editingListing) {
-        await updatePartnerSpaceListing(editingListing.id, {
-          title: form.title.trim(),
-          category: form.category,
-          propertyType: form.propertyType,
-          state: form.state,
-          city: form.city,
-          neighbourhood: form.neighbourhood.trim(),
-          addressDescription: form.addressDescription.trim() || form.neighbourhood.trim(),
-          priceNaira: Number(form.priceNaira),
-          duration: form.duration,
-          bedrooms: Number(form.bedrooms),
-          bathrooms: Number(form.bathrooms),
-          toilets: Number(form.toilets),
-          parkingSpaces: Number(form.parkingSpaces),
-          furnishing: form.furnishing,
-          electricityInfo: form.electricityInfo.trim(),
-          waterSupply: form.waterSupply.trim(),
-          securityInfo: form.securityInfo.trim(),
-          description: form.description.trim(),
-          images: form.images,
-        });
-        setActionFeedback(`Updated listing "${form.title.trim()}".`);
+        await updatePartnerSpaceListing(editingListing.id, payloadData);
+        setActionFeedback(`Updated listing "${payloadData.title}".`);
       } else {
-        const created = await createPartnerSpaceListing({
-          title: form.title.trim(),
-          category: form.category,
-          propertyType: form.propertyType,
-          state: form.state,
-          city: form.city,
-          neighbourhood: form.neighbourhood.trim(),
-          addressDescription: form.addressDescription.trim() || form.neighbourhood.trim(),
-          priceNaira: Number(form.priceNaira),
-          duration: form.duration,
-          bedrooms: Number(form.bedrooms),
-          bathrooms: Number(form.bathrooms),
-          toilets: Number(form.toilets),
-          parkingSpaces: Number(form.parkingSpaces),
-          furnishing: form.furnishing,
-          electricityInfo: form.electricityInfo.trim(),
-          waterSupply: form.waterSupply.trim(),
-          securityInfo: form.securityInfo.trim(),
-          description: form.description.trim(),
-          images: form.images,
-        });
+        const created = await createPartnerSpaceListing(payloadData);
         setActionFeedback(`Listed "${created.title}" (${created.referenceId}) for admin review.`);
       }
       setShowModal(false);
@@ -422,6 +411,7 @@ export const PartnerSpacePage: React.FC = () => {
 
     setRespondingRequest(reqRecord);
     setMatchError(null);
+    setMatchFieldErrors({});
     setMatchForm({
       submissionMode: firstAvailableListing ? 'existing-listing' : 'new-property',
       existingListingId: firstAvailableListing?.id || '',
@@ -448,28 +438,51 @@ export const PartnerSpacePage: React.FC = () => {
     if (!respondingRequest) return;
     setMatchError(null);
 
+    const nextErrors: typeof matchFieldErrors = {};
+
+    const notesCheck = validateTextRule('partnerNotes', matchForm.notesToAdmin);
+    if (!notesCheck.valid) {
+      nextErrors.notesToAdmin = notesCheck.error;
+    }
+
     if (matchForm.submissionMode === 'existing-listing') {
       if (!matchForm.existingListingId) {
         setMatchError('Please select one of your existing listings or switch to New Property.');
         return;
       }
-    } else {
-      if (
-        !matchForm.propertyTitle.trim() ||
-        !matchForm.neighbourhood.trim() ||
-        !matchForm.priceNaira ||
-        Number(matchForm.priceNaira) <= 0 ||
-        !matchForm.description.trim()
-      ) {
-        setMatchError('Complete the property title, neighbourhood, valid price, and description.');
+      if (Object.keys(nextErrors).length > 0) {
+        setMatchFieldErrors(nextErrors);
         return;
       }
-      if (matchForm.images.length === 0) {
-        setMatchError('Please upload at least 1 property photograph or load sample photos.');
+    } else {
+      const titleCheck = validateTextRule('propertyTitle', matchForm.propertyTitle);
+      if (!titleCheck.valid) nextErrors.propertyTitle = titleCheck.error;
+
+      const cityCheck = validateTextRule('locationText', matchForm.city);
+      if (!cityCheck.valid) nextErrors.city = 'Enter a valid city or town.';
+
+      const hoodCheck = validateTextRule('locationText', matchForm.neighbourhood);
+      if (!hoodCheck.valid) nextErrors.neighbourhood = 'Enter a valid neighbourhood.';
+
+      const priceCheck = validateNumberRule('propertyPrice', matchForm.priceNaira);
+      if (!priceCheck.valid) nextErrors.priceNaira = priceCheck.error;
+
+      const descCheck = validateTextRule('propertyDescription', matchForm.description);
+      if (!descCheck.valid) nextErrors.description = descCheck.error;
+
+      const minImg = VALIDATION_CONFIG.media.propertyImage.minCount ?? 5;
+      const maxImg = VALIDATION_CONFIG.media.propertyImage.maxCount;
+      if (matchForm.images.length < minImg || matchForm.images.length > maxImg) {
+        nextErrors.images = `Upload between ${minImg} and ${maxImg} property photographs.`;
+      }
+
+      if (Object.keys(nextErrors).length > 0) {
+        setMatchFieldErrors(nextErrors);
         return;
       }
     }
 
+    setMatchFieldErrors({});
     setSubmittingMatch(true);
     try {
       const payload =
@@ -477,7 +490,7 @@ export const PartnerSpacePage: React.FC = () => {
           ? {
               submissionMode: 'existing-listing',
               existingListingId: matchForm.existingListingId,
-              notesToAdmin: matchForm.notesToAdmin.trim() || undefined,
+              notesToAdmin: notesCheck.cleanedText || undefined,
             }
           : {
               submissionMode: 'new-property',
@@ -489,7 +502,7 @@ export const PartnerSpacePage: React.FC = () => {
               priceNaira: Number(matchForm.priceNaira),
               duration: matchForm.duration,
               description: matchForm.description.trim(),
-              notesToAdmin: matchForm.notesToAdmin.trim() || undefined,
+              notesToAdmin: notesCheck.cleanedText || undefined,
               images: matchForm.images,
             };
 
@@ -1183,14 +1196,17 @@ export const PartnerSpacePage: React.FC = () => {
                     </label>
                     <input
                       type="text"
-                      required
                       value={matchForm.propertyTitle}
-                      onChange={(e) =>
-                        setMatchForm((prev) => ({ ...prev, propertyTitle: e.target.value }))
-                      }
+                      onChange={(e) => {
+                        setMatchForm((prev) => ({ ...prev, propertyTitle: e.target.value }));
+                        clearMatchFieldError('propertyTitle');
+                      }}
                       placeholder="e.g. Newly Finished 2-Bedroom Flat near Admiralty Way"
-                      className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                      className={`w-full h-10 px-3 rounded-xl border text-sm ${
+                        matchFieldErrors.propertyTitle ? 'border-rose-400' : 'border-slate-200'
+                      }`}
                     />
+                    <FieldError message={matchFieldErrors.propertyTitle} />
                   </div>
                   <div>
                     <label className="block font-semibold text-slate-700 mb-1">Category *</label>
@@ -1228,11 +1244,16 @@ export const PartnerSpacePage: React.FC = () => {
                     <label className="block font-semibold text-slate-700 mb-1">City / Town *</label>
                     <input
                       type="text"
-                      required
                       value={matchForm.city}
-                      onChange={(e) => setMatchForm((prev) => ({ ...prev, city: e.target.value }))}
-                      className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                      onChange={(e) => {
+                        setMatchForm((prev) => ({ ...prev, city: e.target.value }));
+                        clearMatchFieldError('city');
+                      }}
+                      className={`w-full h-10 px-3 rounded-xl border text-sm ${
+                        matchFieldErrors.city ? 'border-rose-400' : 'border-slate-200'
+                      }`}
                     />
+                    <FieldError message={matchFieldErrors.city} />
                   </div>
                   <div>
                     <label className="block font-semibold text-slate-700 mb-1">
@@ -1240,28 +1261,37 @@ export const PartnerSpacePage: React.FC = () => {
                     </label>
                     <input
                       type="text"
-                      required
                       value={matchForm.neighbourhood}
-                      onChange={(e) =>
-                        setMatchForm((prev) => ({ ...prev, neighbourhood: e.target.value }))
-                      }
-                      className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                      onChange={(e) => {
+                        setMatchForm((prev) => ({ ...prev, neighbourhood: e.target.value }));
+                        clearMatchFieldError('neighbourhood');
+                      }}
+                      className={`w-full h-10 px-3 rounded-xl border text-sm ${
+                        matchFieldErrors.neighbourhood ? 'border-rose-400' : 'border-slate-200'
+                      }`}
                     />
+                    <FieldError message={matchFieldErrors.neighbourhood} />
                   </div>
                   <div>
                     <label className="block font-semibold text-slate-700 mb-1">
                       Rental Price (₦) *
                     </label>
                     <input
-                      type="number"
-                      required
-                      min={1000}
+                      type="text"
+                      inputMode="numeric"
                       value={matchForm.priceNaira}
-                      onChange={(e) =>
-                        setMatchForm((prev) => ({ ...prev, priceNaira: e.target.value }))
-                      }
-                      className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm tabular-nums"
+                      onChange={(e) => {
+                        setMatchForm((prev) => ({
+                          ...prev,
+                          priceNaira: sanitizeNumericInput(e.target.value),
+                        }));
+                        clearMatchFieldError('priceNaira');
+                      }}
+                      className={`w-full h-10 px-3 rounded-xl border text-sm tabular-nums ${
+                        matchFieldErrors.priceNaira ? 'border-rose-400' : 'border-slate-200'
+                      }`}
                     />
+                    <FieldError message={matchFieldErrors.priceNaira} />
                   </div>
                   <div>
                     <label className="block font-semibold text-slate-700 mb-1">Duration</label>
@@ -1286,70 +1316,35 @@ export const PartnerSpacePage: React.FC = () => {
                     </label>
                     <textarea
                       rows={3}
-                      required
                       value={matchForm.description}
-                      onChange={(e) =>
-                        setMatchForm((prev) => ({ ...prev, description: e.target.value }))
-                      }
+                      onChange={(e) => {
+                        setMatchForm((prev) => ({ ...prev, description: e.target.value }));
+                        clearMatchFieldError('description');
+                      }}
                       placeholder="Describe rooms, power supply, estate security, and inspection readiness..."
-                      className="w-full p-3 rounded-xl border border-slate-200 text-sm"
+                      className={`w-full p-3 rounded-xl border text-sm ${
+                        matchFieldErrors.description ? 'border-rose-400' : 'border-slate-200'
+                      }`}
                     />
+                    <FieldError message={matchFieldErrors.description} />
                   </div>
                   <div className="sm:col-span-2 p-3 rounded-xl bg-[#F6F7FB] border border-slate-200 space-y-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-semibold text-slate-800">
-                        Property Photos ({matchForm.images.length} selected) *
-                      </span>
-                      <div className="flex items-center gap-2">
-                        {matchForm.images.length === 0 && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setMatchForm((prev) => ({ ...prev, images: SAMPLE_DEMO_GALLERY }))
-                            }
-                            className="px-2.5 py-1 rounded-full bg-white border border-slate-200 text-[11px] font-semibold text-slate-700 hover:border-[#0509F9] cursor-pointer"
-                          >
-                            Load Sample Photos
-                          </button>
-                        )}
-                        <label className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[#0509F9] text-white text-[11px] font-semibold cursor-pointer">
-                          <ImageIcon className="w-3.5 h-3.5" />
-                          <span>Upload</span>
-                          <input
-                            type="file"
-                            accept="image/*"
-                            multiple
-                            onChange={handleMatchPhotoUpload}
-                            className="hidden"
-                          />
-                        </label>
-                      </div>
-                    </div>
-                    {matchForm.images.length > 0 && (
-                      <div className="grid grid-cols-5 gap-2">
-                        {matchForm.images.map((img, idx) => (
-                          <div
-                            key={img.id}
-                            className="relative rounded-lg overflow-hidden border border-slate-200 aspect-square bg-white"
-                          >
-                            <img src={img.url} alt={img.caption} className="w-full h-full object-cover" />
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setMatchForm((prev) => ({
-                                  ...prev,
-                                  images: prev.images.filter((_, i) => i !== idx),
-                                }))
-                              }
-                              aria-label="Remove photo"
-                              className="absolute top-1 right-1 w-5 h-5 rounded-full bg-slate-900/75 text-white flex items-center justify-center cursor-pointer"
-                            >
-                              <X className="w-3 h-3" />
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
+                    <span className="block font-semibold text-slate-800">
+                      Property Photographs *
+                    </span>
+                    <PropertyImageManager
+                      images={matchForm.images}
+                      onChange={(nextImages) => {
+                        setMatchForm((prev) => ({ ...prev, images: nextImages }));
+                        clearMatchFieldError('images');
+                      }}
+                      error={matchFieldErrors.images}
+                      onClearError={() => clearMatchFieldError('images')}
+                      onLoadSamplePhotos={() => {
+                        setMatchForm((prev) => ({ ...prev, images: SAMPLE_DEMO_GALLERY }));
+                        clearMatchFieldError('images');
+                      }}
+                    />
                   </div>
                 </div>
               )}
@@ -1361,12 +1356,16 @@ export const PartnerSpacePage: React.FC = () => {
                 <textarea
                   rows={2}
                   value={matchForm.notesToAdmin}
-                  onChange={(e) =>
-                    setMatchForm((prev) => ({ ...prev, notesToAdmin: e.target.value }))
-                  }
+                  onChange={(e) => {
+                    setMatchForm((prev) => ({ ...prev, notesToAdmin: e.target.value }));
+                    clearMatchFieldError('notesToAdmin');
+                  }}
                   placeholder="Inspection window, agency terms, or move-in readiness..."
-                  className="w-full p-3 rounded-xl border border-slate-200 text-sm"
+                  className={`w-full p-3 rounded-xl border text-sm ${
+                    matchFieldErrors.notesToAdmin ? 'border-rose-400' : 'border-slate-200'
+                  }`}
                 />
+                <FieldError message={matchFieldErrors.notesToAdmin} />
               </div>
 
               <div className="flex items-center justify-end gap-2.5 pt-2">
@@ -1408,7 +1407,7 @@ export const PartnerSpacePage: React.FC = () => {
                   {editingListing ? 'Edit Property Listing' : 'List a Property'}
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Requires 5–10 photographs. Private partner telephone numbers are never exposed publicly.
+                  Private partner telephone numbers are never exposed publicly.
                 </p>
               </div>
               <button
@@ -1423,18 +1422,23 @@ export const PartnerSpacePage: React.FC = () => {
 
             <FormFeedbackBanner type="error" message={formError} />
 
-            <form onSubmit={handleSaveListing} className="space-y-4 text-xs">
+            <form onSubmit={handleSaveListing} noValidate className="space-y-4 text-xs">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="sm:col-span-2">
                   <label className="block font-semibold text-slate-700 mb-1">Property Title *</label>
                   <input
                     type="text"
-                    required
                     value={form.title}
-                    onChange={(e) => setForm({ ...form, title: e.target.value })}
+                    onChange={(e) => {
+                      setForm({ ...form, title: e.target.value });
+                      clearFormFieldError('title');
+                    }}
                     placeholder="e.g. Renovated 2-Bedroom Flat in Yaba"
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                    className={`w-full h-10 px-3 rounded-xl border text-sm ${
+                      formFieldErrors.title ? 'border-rose-400' : 'border-slate-200'
+                    }`}
                   />
+                  <FieldError message={formFieldErrors.title} />
                 </div>
 
                 <div>
@@ -1479,37 +1483,52 @@ export const PartnerSpacePage: React.FC = () => {
                   <label className="block font-semibold text-slate-700 mb-1">City / Town *</label>
                   <input
                     type="text"
-                    required
                     value={form.city}
-                    onChange={(e) => setForm({ ...form, city: e.target.value })}
+                    onChange={(e) => {
+                      setForm({ ...form, city: e.target.value });
+                      clearFormFieldError('city');
+                    }}
                     placeholder="e.g. Lekki, Yaba, Wuse II"
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                    className={`w-full h-10 px-3 rounded-xl border text-sm ${
+                      formFieldErrors.city ? 'border-rose-400' : 'border-slate-200'
+                    }`}
                   />
+                  <FieldError message={formFieldErrors.city} />
                 </div>
 
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">Neighbourhood *</label>
                   <input
                     type="text"
-                    required
                     value={form.neighbourhood}
-                    onChange={(e) => setForm({ ...form, neighbourhood: e.target.value })}
+                    onChange={(e) => {
+                      setForm({ ...form, neighbourhood: e.target.value });
+                      clearFormFieldError('neighbourhood');
+                    }}
                     placeholder="e.g. Lekki Phase 1"
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                    className={`w-full h-10 px-3 rounded-xl border text-sm ${
+                      formFieldErrors.neighbourhood ? 'border-rose-400' : 'border-slate-200'
+                    }`}
                   />
+                  <FieldError message={formFieldErrors.neighbourhood} />
                 </div>
 
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">Rental Price (₦) *</label>
                   <input
-                    type="number"
-                    required
-                    min={1000}
+                    type="text"
+                    inputMode="numeric"
                     value={form.priceNaira}
-                    onChange={(e) => setForm({ ...form, priceNaira: e.target.value })}
+                    onChange={(e) => {
+                      setForm({ ...form, priceNaira: sanitizeNumericInput(e.target.value) });
+                      clearFormFieldError('priceNaira');
+                    }}
                     placeholder="e.g. 2800000"
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm tabular-nums"
+                    className={`w-full h-10 px-3 rounded-xl border text-sm tabular-nums ${
+                      formFieldErrors.priceNaira ? 'border-rose-400' : 'border-slate-200'
+                    }`}
                   />
+                  <FieldError message={formFieldErrors.priceNaira} />
                 </div>
 
                 <div>
@@ -1542,113 +1561,77 @@ export const PartnerSpacePage: React.FC = () => {
                   <div>
                     <label className="block font-semibold text-slate-700 mb-1">Bedrooms</label>
                     <input
-                      type="number"
-                      min={0}
+                      type="text"
+                      inputMode="numeric"
                       value={form.bedrooms}
-                      onChange={(e) => setForm({ ...form, bedrooms: Number(e.target.value) })}
+                      onChange={(e) => {
+                        const clean = sanitizeNumericInput(e.target.value);
+                        setForm({ ...form, bedrooms: clean === '' ? 0 : Number(clean) });
+                      }}
                       className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm tabular-nums"
                     />
                   </div>
                   <div>
                     <label className="block font-semibold text-slate-700 mb-1">Bathrooms</label>
                     <input
-                      type="number"
-                      min={0}
+                      type="text"
+                      inputMode="numeric"
                       value={form.bathrooms}
-                      onChange={(e) => setForm({ ...form, bathrooms: Number(e.target.value) })}
+                      onChange={(e) => {
+                        const clean = sanitizeNumericInput(e.target.value);
+                        setForm({ ...form, bathrooms: clean === '' ? 0 : Number(clean) });
+                      }}
                       className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm tabular-nums"
                     />
                   </div>
                   <div>
                     <label className="block font-semibold text-slate-700 mb-1">Parking</label>
                     <input
-                      type="number"
-                      min={0}
+                      type="text"
+                      inputMode="numeric"
                       value={form.parkingSpaces}
-                      onChange={(e) => setForm({ ...form, parkingSpaces: Number(e.target.value) })}
+                      onChange={(e) => {
+                        const clean = sanitizeNumericInput(e.target.value);
+                        setForm({ ...form, parkingSpaces: clean === '' ? 0 : Number(clean) });
+                      }}
                       className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm tabular-nums"
                     />
                   </div>
                 </div>
 
                 <div className="sm:col-span-2">
-                  <label className="block font-semibold text-slate-700 mb-1">Description</label>
+                  <label className="block font-semibold text-slate-700 mb-1">Description *</label>
                   <textarea
                     rows={3}
                     value={form.description}
-                    onChange={(e) => setForm({ ...form, description: e.target.value })}
+                    onChange={(e) => {
+                      setForm({ ...form, description: e.target.value });
+                      clearFormFieldError('description');
+                    }}
                     placeholder="Describe utilities, estate rules, and nearby landmarks..."
-                    className="w-full p-3 rounded-xl border border-slate-200 text-sm"
+                    className={`w-full p-3 rounded-xl border text-sm ${
+                      formFieldErrors.description ? 'border-rose-400' : 'border-slate-200'
+                    }`}
                   />
+                  <FieldError message={formFieldErrors.description} />
                 </div>
               </div>
 
-              {/* Property Photographs Upload (5-10 enforced) */}
-              <div className="p-3.5 rounded-xl bg-[#F6F7FB] border border-slate-200 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <p className="font-semibold text-slate-800">
-                      Property Pictures ({form.images.length} / 5–10 required) *
-                    </p>
-                    <p className="text-[11px] text-slate-500">
-                      Upload between 5 and 10 clear photos of rooms, kitchen, bathroom, and exterior.
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {form.images.length < 5 && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setForm((prev) => ({
-                            ...prev,
-                            images: SAMPLE_DEMO_GALLERY,
-                          }))
-                        }
-                        className="px-2.5 py-1 rounded-full bg-white border border-slate-200 text-[11px] font-semibold text-slate-700 hover:border-[#0509F9] cursor-pointer"
-                      >
-                        Load 5 Sample Photos
-                      </button>
-                    )}
-                    <label className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[#0509F9] text-white text-[11px] font-semibold cursor-pointer">
-                      <ImageIcon className="w-3.5 h-3.5" />
-                      <span>Upload Photos</span>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        multiple
-                        onChange={handlePhotoUpload}
-                        className="hidden"
-                      />
-                    </label>
-                  </div>
-                </div>
-
-                {form.images.length > 0 && (
-                  <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
-                    {form.images.map((img, idx) => (
-                      <div key={img.id} className="relative rounded-lg overflow-hidden border border-slate-200 bg-white aspect-square">
-                        <img
-                          src={img.url}
-                          alt={img.caption}
-                          className="w-full h-full object-cover"
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setForm((prev) => ({
-                              ...prev,
-                              images: prev.images.filter((_, i) => i !== idx),
-                            }))
-                          }
-                          aria-label={`Remove photo ${idx + 1}`}
-                          className="absolute top-1 right-1 w-5 h-5 rounded-full bg-slate-900/75 text-white flex items-center justify-center cursor-pointer"
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
+              <div className="p-3.5 rounded-xl bg-[#F6F7FB] border border-slate-200 space-y-2.5">
+                <p className="font-semibold text-slate-800">Property Pictures *</p>
+                <PropertyImageManager
+                  images={form.images}
+                  onChange={(nextImages) => {
+                    setForm((prev) => ({ ...prev, images: nextImages }));
+                    clearFormFieldError('images');
+                  }}
+                  error={formFieldErrors.images}
+                  onClearError={() => clearFormFieldError('images')}
+                  onLoadSamplePhotos={() => {
+                    setForm((prev) => ({ ...prev, images: SAMPLE_DEMO_GALLERY }));
+                    clearFormFieldError('images');
+                  }}
+                />
               </div>
 
               <div className="flex items-center justify-end gap-2.5 pt-2">

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   BadgeCheck,
@@ -15,6 +15,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { useSyntonia } from '../context/SyntoniaContext';
+import { useRestoreScrollOnReady } from '../context/NavigationHistoryContext';
 import { PublicUserProfile, PublicUserSummary } from '../types/syntonia';
 import { SocialPostCard } from '../components/community/SocialPostCard';
 import {
@@ -28,6 +29,7 @@ type PublicTab = 'posts' | 'replies' | 'media' | 'liked';
 
 export const PublicProfilePage: React.FC = () => {
   const { username = '' } = useParams<{ username: string }>();
+  const navigate = useNavigate();
   const { user, toggleFollowByUsername, isFollowingHandle } = useSyntonia();
 
   const [profile, setProfile] = useState<PublicUserProfile | null>(null);
@@ -72,6 +74,8 @@ export const PublicProfilePage: React.FC = () => {
       active = false;
     };
   }, [cleanUsername]);
+
+  useRestoreScrollOnReady(!loading && Boolean(profile));
 
   const handleToggleProfileFollow = async () => {
     if (!profile || profile.isSelf) return;
@@ -348,7 +352,16 @@ export const PublicProfilePage: React.FC = () => {
             profile.replies.map((reply) => (
               <div
                 key={reply.id}
-                className="bg-white border border-slate-200 rounded-xl p-4 space-y-2"
+                role="button"
+                tabIndex={0}
+                onClick={() => navigate(`/post/${encodeURIComponent(reply.postId)}`)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    navigate(`/post/${encodeURIComponent(reply.postId)}`);
+                  }
+                }}
+                className="bg-white border border-slate-200 hover:border-[#0509F9]/40 rounded-xl p-4 space-y-2 transition-colors cursor-pointer"
               >
                 <div className="text-xs text-slate-500 flex items-center gap-1.5">
                   <MessageCircle className="w-3.5 h-3.5 text-[#0509F9]" />
@@ -356,6 +369,7 @@ export const PublicProfilePage: React.FC = () => {
                     Replied to{' '}
                     <Link
                       to={`/u/${encodeURIComponent(reply.postAuthorHandle.replace(/^@+/, ''))}`}
+                      onClick={(e) => e.stopPropagation()}
                       className="font-semibold text-slate-700 hover:text-[#0509F9]"
                     >
                       {reply.postAuthorName}

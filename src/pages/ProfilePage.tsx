@@ -21,6 +21,8 @@ import {
   FormFeedbackBanner,
   SPRING_TACTILE,
 } from '../components/common/MotionPrimitives';
+import { FieldError } from '../components/common/ValidationMessage';
+import { validateFullName, validateTextRule } from '../utils/validation';
 
 type ProfileTab = 'posts' | 'saved-posts' | 'saved-properties' | 'settings';
 
@@ -46,6 +48,12 @@ export const ProfilePage: React.FC = () => {
   const [editState, setEditState] = useState(user.state);
   const [editCity, setEditCity] = useState(user.city);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<{
+    fullName?: string;
+    city?: string;
+    bio?: string;
+  }>({});
 
   useEffect(() => {
     setEditName(user.fullName);
@@ -55,7 +63,10 @@ export const ProfilePage: React.FC = () => {
   }, [user.bio, user.city, user.fullName, user.state]);
 
   const userPosts = posts.filter(
-    (p) => p.authorId === 'current-user' || p.authorHandle === `@${user.username}`
+    (p) =>
+      p.authorId === 'current-user' ||
+      p.authorId === user.id ||
+      p.authorHandle.toLowerCase() === `@${user.username.toLowerCase()}`
   );
   const bookmarkedPosts = posts.filter((p) => p.isBookmarked);
   const savedProperties = properties.filter((p) => savedPropertyIds.includes(p.id));
@@ -67,16 +78,39 @@ export const ProfilePage: React.FC = () => {
     .slice(0, 2)
     .toUpperCase();
 
-  const handleSaveSettings = (e: React.FormEvent) => {
+  const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    updateProfile({
-      fullName: editName.trim() || user.fullName,
-      bio: editBio.trim(),
-      state: editState,
-      city: editCity.trim(),
-    });
-    setSavedNotice(true);
-    setTimeout(() => setSavedNotice(false), 2200);
+    setSavedNotice(false);
+    setSettingsError(null);
+
+    const nextErrors: { fullName?: string; city?: string; bio?: string } = {};
+    const nameCheck = validateFullName(editName);
+    if (!nameCheck.valid) nextErrors.fullName = nameCheck.error;
+
+    const cityCheck = validateTextRule('locationText', editCity);
+    if (!cityCheck.valid) nextErrors.city = cityCheck.error;
+
+    const bioCheck = validateTextRule('profileBio', editBio);
+    if (!bioCheck.valid) nextErrors.bio = bioCheck.error;
+
+    if (Object.keys(nextErrors).length > 0) {
+      setFieldErrors(nextErrors);
+      return;
+    }
+
+    setFieldErrors({});
+    try {
+      await updateProfile({
+        fullName: nameCheck.cleanedText || editName.trim(),
+        bio: bioCheck.cleanedText ?? '',
+        state: editState,
+        city: cityCheck.cleanedText || editCity.trim(),
+      });
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 2200);
+    } catch (err: any) {
+      setSettingsError(err?.message || 'Unable to save profile changes.');
+    }
   };
 
   if (!isDemoAuthenticated) {
@@ -93,13 +127,13 @@ export const ProfilePage: React.FC = () => {
             to="/auth/login"
             className="px-5 py-2.5 rounded-full bg-[#0509F9] text-white text-sm font-semibold"
           >
-            Sign In
+            Log In
           </Link>
           <Link
-            to="/auth/register"
+            to="/auth"
             className="px-5 py-2.5 rounded-full border border-slate-200 text-slate-800 text-sm font-semibold"
           >
-            Create Account
+            Welcome Screen
           </Link>
         </div>
       </div>
@@ -120,8 +154,16 @@ export const ProfilePage: React.FC = () => {
             <Settings className="w-4 h-4 text-white" />
           </button>
 
-          <div className="w-20 h-20 rounded-full bg-white text-[#0B1238] border-4 border-white/80 mx-auto flex items-center justify-center font-display font-bold text-2xl shadow-md">
-            {initials}
+          <div className="w-20 h-20 rounded-full bg-white text-[#0B1238] border-4 border-white/80 mx-auto flex items-center justify-center font-display font-bold text-2xl shadow-md overflow-hidden">
+            {user.avatarUrl ? (
+              <img
+                src={user.avatarUrl}
+                alt={user.fullName}
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              initials
+            )}
           </div>
 
           <h1 className="mt-3 font-display font-bold text-xl sm:text-2xl">{user.fullName}</h1>
@@ -149,7 +191,7 @@ export const ProfilePage: React.FC = () => {
           <div className="grid grid-cols-3 text-center max-w-md mx-auto">
             <div>
               <p className="font-display font-bold text-lg text-slate-900 tabular-nums">
-                {userPosts.length + 12}
+                {userPosts.length}
               </p>
               <p className="text-xs text-slate-500">Posts</p>
             </div>
@@ -182,6 +224,18 @@ export const ProfilePage: React.FC = () => {
                 Roommate Search: <strong>{user.roommateSearchActive ? 'Active' : 'Paused'}</strong>
               </span>
             </div>
+            {user.interests && user.interests.length > 0 && (
+              <div className="flex flex-wrap items-center justify-center gap-1.5 pt-2">
+                {user.interests.map((interest) => (
+                  <span
+                    key={interest}
+                    className="px-2.5 py-0.5 rounded-full bg-[#EEF1FF] text-[#0509F9] text-[11px] font-semibold"
+                  >
+                    {interest}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="max-w-md mx-auto flex flex-wrap items-center justify-center gap-2.5">
@@ -338,9 +392,10 @@ export const ProfilePage: React.FC = () => {
             </h2>
 
             <FormFeedbackBanner
-              type="success"
+              type={settingsError ? 'error' : 'success'}
               message={
-                savedNotice ? 'Profile details updated for this demonstration session.' : null
+                settingsError ||
+                (savedNotice ? 'Profile details updated for this demonstration session.' : null)
               }
             />
 
@@ -350,9 +405,13 @@ export const ProfilePage: React.FC = () => {
                 <input
                   type="text"
                   value={editName}
-                  onChange={(e) => setEditName(e.target.value)}
+                  onChange={(e) => {
+                    setEditName(e.target.value);
+                    if (fieldErrors.fullName) setFieldErrors((p) => ({ ...p, fullName: undefined }));
+                  }}
                   className="w-full h-10 px-3 rounded-lg border border-slate-200 text-sm"
                 />
+                <FieldError message={fieldErrors.fullName} />
               </div>
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">Email (Unique)</label>
@@ -380,9 +439,13 @@ export const ProfilePage: React.FC = () => {
                 <input
                   type="text"
                   value={editCity}
-                  onChange={(e) => setEditCity(e.target.value)}
+                  onChange={(e) => {
+                    setEditCity(e.target.value);
+                    if (fieldErrors.city) setFieldErrors((p) => ({ ...p, city: undefined }));
+                  }}
                   className="w-full h-10 px-3 rounded-lg border border-slate-200 text-sm"
                 />
+                <FieldError message={fieldErrors.city} />
               </div>
             </div>
 
@@ -391,9 +454,13 @@ export const ProfilePage: React.FC = () => {
               <textarea
                 rows={3}
                 value={editBio}
-                onChange={(e) => setEditBio(e.target.value)}
+                onChange={(e) => {
+                  setEditBio(e.target.value);
+                  if (fieldErrors.bio) setFieldErrors((p) => ({ ...p, bio: undefined }));
+                }}
                 className="w-full p-3 rounded-lg border border-slate-200 text-sm"
               />
+              <FieldError message={fieldErrors.bio} />
             </div>
 
             <div className="space-y-2.5 pt-1">
@@ -514,14 +581,14 @@ export const ProfilePage: React.FC = () => {
               </Link>
               <button
                 type="button"
-                onClick={() => {
-                  logoutDemo();
-                  navigate('/auth/login');
+                onClick={async () => {
+                  await logoutDemo();
+                  navigate('/auth', { replace: true });
                 }}
                 className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-full bg-slate-100 hover:bg-slate-200 active:scale-98 font-semibold text-slate-800 transition-all cursor-pointer"
               >
                 <LogOut className="w-4 h-4" />
-                <span>Sign Out (Demo Session)</span>
+                <span>Log Out</span>
               </button>
             </div>
             <p className="text-[11px] text-slate-500 pt-2 border-t border-slate-100">

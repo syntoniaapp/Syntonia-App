@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -20,27 +20,52 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useSyntonia } from '../context/SyntoniaContext';
-import { PartnerRole, PropertyCategory } from '../types/syntonia';
+import { PartnerRole, PropertyCategory, PropertyGalleryItem } from '../types/syntonia';
 import { formatNaira, NIGERIAN_STATES } from '../utils/format';
 import { EASE_SMOOTH, FormFeedbackBanner, SPRING_TACTILE } from '../components/common/MotionPrimitives';
+import { VALIDATION_CONFIG } from '../config/validationConfig';
+import {
+  sanitizeNumericInput,
+  validateEmail,
+  validateFullName,
+  validateNumberRule,
+  validatePhoneNumber,
+  validateTextRule,
+} from '../utils/validation';
+import { FieldError } from '../components/common/ValidationMessage';
+import { PropertyImageManager } from '../components/common/MediaUploaders';
 
 type PartnerTab = 'submit' | 'listings' | 'enquiries' | 'payments' | 'tenants' | 'reports';
 
+const PARTNER_SAMPLE_GALLERY: PropertyGalleryItem[] = [
+  { id: 'sg-1', url: '/src/assets/images/lagos_apartment_living_1796466980891.jpg', caption: 'Living Area' },
+  { id: 'sg-2', url: '/src/assets/images/lekki_kitchen_dining_1796466980958.jpg', caption: 'Kitchen & Dining' },
+  { id: 'sg-3', url: '/src/assets/images/ikoyi_exterior_facade_1796466980904.jpg', caption: 'Building Exterior' },
+  { id: 'sg-4', url: '/src/assets/images/abuja_shortlet_bedroom_1796466979838.jpg', caption: 'Primary Bedroom' },
+  { id: 'sg-5', url: '/src/assets/images/vi_office_space_1796466980900.jpg', caption: 'Interior View' },
+];
+
 export const PartnerPage: React.FC = () => {
   const {
-    properties,
     partnerStatus,
     partnerRole,
-    partnerSubmittedProperties,
+    partnerManagedListings,
     partnerRentals,
     partnerEnquiries,
     partnerMaintenance,
     submitPartnerApplication,
-    submitPartnerProperty,
+    refreshPartnerSpaceListings,
+    createPartnerSpaceListing,
     setDemoPartnerStatus,
   } = useSyntonia();
 
   const [activeTab, setActiveTab] = useState<PartnerTab>('listings');
+
+  useEffect(() => {
+    if (partnerStatus === 'Approved') {
+      void refreshPartnerSpaceListings();
+    }
+  }, [partnerStatus, refreshPartnerSpaceListings]);
 
   const [appForm, setAppForm] = useState({
     fullName: '',
@@ -59,6 +84,16 @@ export const PartnerPage: React.FC = () => {
     directAuthAgreed: false,
   });
   const [appError, setAppError] = useState<string | null>(null);
+  const [appSubmitting, setAppSubmitting] = useState(false);
+  const [appFieldErrors, setAppFieldErrors] = useState<{
+    fullName?: string;
+    email?: string;
+    phone?: string;
+    idNumber?: string;
+    residentialAddress?: string;
+    directRelationshipExplanation?: string;
+    directAuthAgreed?: string;
+  }>({});
 
   const [propForm, setPropForm] = useState({
     title: '',
@@ -79,115 +114,188 @@ export const PartnerPage: React.FC = () => {
     waterSupply: '',
     securityInfo: '',
     description: '',
-    selectedImagesCount: 5,
+    images: [] as PropertyGalleryItem[],
   });
   const [propError, setPropError] = useState<string | null>(null);
+  const [propSubmitting, setPropSubmitting] = useState(false);
   const [propSuccessRef, setPropSuccessRef] = useState<string | null>(null);
+  const [propFieldErrors, setPropFieldErrors] = useState<{
+    title?: string;
+    neighbourhood?: string;
+    priceNaira?: string;
+    description?: string;
+    images?: string;
+  }>({});
 
-  const handleApplicationSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    setAppError(null);
-    if (
-      !appForm.fullName.trim() ||
-      !appForm.email.trim() ||
-      !appForm.phone.trim() ||
-      !appForm.idNumber.trim() ||
-      !appForm.directRelationshipExplanation.trim()
-    ) {
-      setAppError('Complete all required personal, verification, and direct relationship fields.');
-      return;
-    }
-    if (!appForm.directAuthAgreed) {
-      setAppError('You must confirm Syntonía’s Direct Representation Policy before applying.');
-      return;
-    }
-    submitPartnerApplication({
-      fullName: appForm.fullName,
-      email: appForm.email,
-      phone: appForm.phone,
-      residentialAddress: appForm.residentialAddress,
-      state: appForm.state,
-      role: appForm.role,
-      businessName: appForm.businessName,
-      yearsExperience: appForm.yearsExperience,
-      areasOfOperation: appForm.areasOfOperation,
-      propertiesManaged: appForm.propertiesManaged,
-      idType: appForm.idType,
-      idNumber: appForm.idNumber,
+  const clearAppFieldError = (key: keyof typeof appFieldErrors) => {
+    setAppFieldErrors((prev) => {
+      if (!prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
     });
+    if (appError) setAppError(null);
   };
 
-  const handlePropertySubmit = (e: React.FormEvent) => {
+  const clearPropFieldError = (key: keyof typeof propFieldErrors) => {
+    setPropFieldErrors((prev) => {
+      if (!prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    if (propError) setPropError(null);
+  };
+
+  const handleApplicationSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAppError(null);
+
+    const nextErrors: typeof appFieldErrors = {};
+    const nameCheck = validateFullName(appForm.fullName);
+    if (!nameCheck.valid) nextErrors.fullName = nameCheck.error;
+
+    const emailCheck = validateEmail(appForm.email);
+    if (!emailCheck.valid) nextErrors.email = emailCheck.error;
+
+    const phoneCheck = validatePhoneNumber(appForm.phone, true);
+    if (!phoneCheck.valid) nextErrors.phone = phoneCheck.error;
+
+    if (appForm.idNumber.trim().length < 5) {
+      nextErrors.idNumber = 'Enter a valid government ID number.';
+    }
+
+    const addrCheck = validateTextRule('addressDescription', appForm.residentialAddress);
+    if (!addrCheck.valid) nextErrors.residentialAddress = addrCheck.error;
+
+    const relCheck = validateTextRule(
+      'partnerRelationshipExplanation',
+      appForm.directRelationshipExplanation
+    );
+    if (!relCheck.valid) nextErrors.directRelationshipExplanation = relCheck.error;
+
+    if (!appForm.directAuthAgreed) {
+      nextErrors.directAuthAgreed =
+        'Confirm Syntonía’s Direct Representation Policy to continue.';
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setAppFieldErrors(nextErrors);
+      return;
+    }
+
+    setAppFieldErrors({});
+    setAppSubmitting(true);
+    try {
+      await submitPartnerApplication({
+        fullName: nameCheck.cleanedText || appForm.fullName.trim(),
+        email: emailCheck.cleanedText || appForm.email.trim(),
+        phone: phoneCheck.cleanedText || appForm.phone.trim(),
+        residentialAddress: addrCheck.cleanedText || appForm.residentialAddress.trim(),
+        state: appForm.state,
+        role: appForm.role,
+        businessName: appForm.businessName.trim(),
+        yearsExperience: appForm.yearsExperience,
+        areasOfOperation: appForm.areasOfOperation,
+        propertiesManaged: appForm.propertiesManaged,
+        idType: appForm.idType,
+        idNumber: appForm.idNumber.trim(),
+        directRelationshipExplanation:
+          relCheck.cleanedText || appForm.directRelationshipExplanation.trim(),
+      });
+    } catch (err) {
+      setAppError(err instanceof Error ? err.message : 'Unable to submit partner application.');
+    } finally {
+      setAppSubmitting(false);
+    }
+  };
+
+  const handlePropertySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setPropError(null);
     setPropSuccessRef(null);
 
-    if (propForm.selectedImagesCount < 5 || propForm.selectedImagesCount > 10) {
-      setPropError(
-        'Submission rejected: Syntonía requires a minimum of 5 and a maximum of 10 property photographs.'
-      );
+    const nextErrors: typeof propFieldErrors = {};
+
+    const titleCheck = validateTextRule('propertyTitle', propForm.title);
+    if (!titleCheck.valid) nextErrors.title = titleCheck.error;
+
+    const hoodCheck = validateTextRule('locationText', propForm.neighbourhood);
+    if (!hoodCheck.valid) nextErrors.neighbourhood = 'Enter the property neighbourhood or area.';
+
+    const priceCheck = validateNumberRule('propertyPrice', propForm.priceNaira);
+    if (!priceCheck.valid) nextErrors.priceNaira = priceCheck.error;
+
+    const descCheck = validateTextRule('propertyDescription', propForm.description);
+    if (!descCheck.valid) nextErrors.description = descCheck.error;
+
+    const minImg = VALIDATION_CONFIG.media.propertyImage.minCount ?? 5;
+    const maxImg = VALIDATION_CONFIG.media.propertyImage.maxCount;
+    if (propForm.images.length < minImg || propForm.images.length > maxImg) {
+      nextErrors.images = `Upload between ${minImg} and ${maxImg} property photographs.`;
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setPropFieldErrors(nextErrors);
       return;
     }
 
-    if (!propForm.title.trim() || !propForm.neighbourhood.trim() || !propForm.priceNaira) {
-      setPropError('Complete the property title, neighbourhood, and rental price.');
-      return;
-    }
-
-    const duplicateMatch = properties.some(
+    const duplicateMatch = partnerManagedListings.some(
       (p) =>
-        p.neighbourhood.toLowerCase() === propForm.neighbourhood.trim().toLowerCase() &&
-        p.title.toLowerCase() === propForm.title.trim().toLowerCase()
+        p.neighbourhood.toLowerCase() === (hoodCheck.cleanedText || propForm.neighbourhood.trim()).toLowerCase() &&
+        p.title.toLowerCase() === (titleCheck.cleanedText || propForm.title.trim()).toLowerCase()
     );
     if (duplicateMatch) {
       setPropError(
-        'Potential duplicate detected: An existing approved listing matches this title and neighbourhood. Flagged for administrative review.'
+        'Potential duplicate detected: An existing listing in your portfolio matches this title and neighbourhood.'
       );
       return;
     }
 
-    const demoGallery = Array.from({ length: propForm.selectedImagesCount }, (_, idx) => ({
-      id: `sub-img-${idx}`,
-      url: '/src/assets/images/lagos_apartment_living_1796466980891.jpg',
-      caption: `Submitted property photograph ${idx + 1}`,
-    }));
+    setPropFieldErrors({});
+    setPropSubmitting(true);
+    try {
+      const created = await createPartnerSpaceListing({
+        title: titleCheck.cleanedText || propForm.title.trim(),
+        category: propForm.category,
+        propertyType: propForm.propertyType,
+        description: descCheck.cleanedText || propForm.description.trim(),
+        state: propForm.state,
+        city: propForm.city,
+        neighbourhood: hoodCheck.cleanedText || propForm.neighbourhood.trim(),
+        addressDescription: propForm.addressDescription.trim() || propForm.neighbourhood.trim(),
+        priceNaira: priceCheck.value ?? Number(propForm.priceNaira),
+        duration: propForm.duration,
+        availability: 'Available',
+        bedrooms: Number(propForm.bedrooms),
+        bathrooms: Number(propForm.bathrooms),
+        toilets: Number(propForm.toilets),
+        parkingSpaces: Number(propForm.parkingSpaces),
+        furnishing: propForm.furnishing,
+        electricityInfo: propForm.electricityInfo.trim() || 'Prepaid meter',
+        waterSupply: propForm.waterSupply.trim() || 'Borehole supply',
+        securityInfo: propForm.securityInfo.trim() || 'Gated estate security',
+        facilities: ['Gated Access', 'Prepaid Meter'],
+        images: propForm.images,
+      });
 
-    const created = submitPartnerProperty({
-      title: propForm.title.trim(),
-      category: propForm.category,
-      propertyType: propForm.propertyType,
-      description:
-        propForm.description.trim() ||
-        'Submitted via Partner Portal awaiting Syntonía physical & document verification.',
-      state: propForm.state,
-      city: propForm.city,
-      neighbourhood: propForm.neighbourhood.trim(),
-      addressDescription: propForm.addressDescription.trim() || propForm.neighbourhood.trim(),
-      priceNaira: Number(propForm.priceNaira),
-      duration: propForm.duration,
-      availability: 'Available',
-      bedrooms: Number(propForm.bedrooms),
-      bathrooms: Number(propForm.bathrooms),
-      toilets: Number(propForm.toilets),
-      parkingSpaces: Number(propForm.parkingSpaces),
-      furnishing: propForm.furnishing,
-      electricityInfo: propForm.electricityInfo.trim() || 'Prepaid meter',
-      waterSupply: propForm.waterSupply.trim() || 'Borehole supply',
-      securityInfo: propForm.securityInfo.trim() || 'Gated estate security',
-      facilities: ['Gated Access', 'Prepaid Meter'],
-      images: demoGallery,
-      partnerRoleLabel: partnerRole || 'Landlord',
-    });
-
-    setPropSuccessRef(created.referenceId);
-    setPropForm((prev) => ({
-      ...prev,
-      title: '',
-      neighbourhood: '',
-      addressDescription: '',
-      priceNaira: '',
-      description: '',
-    }));
+      setPropSuccessRef(created.referenceId);
+      setPropForm((prev) => ({
+        ...prev,
+        title: '',
+        neighbourhood: '',
+        addressDescription: '',
+        priceNaira: '',
+        description: '',
+        images: [],
+      }));
+    } catch (err) {
+      setPropError(
+        err instanceof Error ? err.message : 'Unable to submit listing for administrative review.'
+      );
+    } finally {
+      setPropSubmitting(false);
+    }
   };
 
   const totalCollected = partnerRentals
@@ -264,6 +372,7 @@ export const PartnerPage: React.FC = () => {
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <form
             onSubmit={handleApplicationSubmit}
+            noValidate
             className="lg:col-span-8 bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4 text-xs"
           >
             <FormFeedbackBanner type="error" message={appError} />
@@ -301,40 +410,64 @@ export const PartnerPage: React.FC = () => {
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-              <div className="relative">
-                <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  required
-                  value={appForm.fullName}
-                  onChange={(e) => setAppForm({ ...appForm, fullName: e.target.value })}
-                  placeholder="Full Legal Name *"
-                  className="w-full h-11 pl-10 pr-3 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#0509F9]"
-                />
+              <div>
+                <div className="relative">
+                  <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={appForm.fullName}
+                    onChange={(e) => {
+                      setAppForm({ ...appForm, fullName: e.target.value });
+                      clearAppFieldError('fullName');
+                    }}
+                    placeholder="Full Legal Name *"
+                    className={`w-full h-11 pl-10 pr-3 rounded-xl border text-sm focus:outline-none focus:border-[#0509F9] ${
+                      appFieldErrors.fullName ? 'border-rose-400' : 'border-slate-200'
+                    }`}
+                  />
+                </div>
+                <FieldError message={appFieldErrors.fullName} />
               </div>
 
-              <div className="relative">
-                <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="email"
-                  required
-                  value={appForm.email}
-                  onChange={(e) => setAppForm({ ...appForm, email: e.target.value })}
-                  placeholder="Email Address *"
-                  className="w-full h-11 pl-10 pr-3 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#0509F9]"
-                />
+              <div>
+                <div className="relative">
+                  <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="email"
+                    value={appForm.email}
+                    onChange={(e) => {
+                      setAppForm({ ...appForm, email: e.target.value });
+                      clearAppFieldError('email');
+                    }}
+                    placeholder="Email Address *"
+                    className={`w-full h-11 pl-10 pr-3 rounded-xl border text-sm focus:outline-none focus:border-[#0509F9] ${
+                      appFieldErrors.email ? 'border-rose-400' : 'border-slate-200'
+                    }`}
+                  />
+                </div>
+                <FieldError message={appFieldErrors.email} />
               </div>
 
-              <div className="relative">
-                <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="tel"
-                  required
-                  value={appForm.phone}
-                  onChange={(e) => setAppForm({ ...appForm, phone: e.target.value })}
-                  placeholder="Private Phone Number *"
-                  className="w-full h-11 pl-10 pr-3 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#0509F9]"
-                />
+              <div>
+                <div className="relative">
+                  <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="tel"
+                    value={appForm.phone}
+                    onChange={(e) => {
+                      setAppForm({
+                        ...appForm,
+                        phone: e.target.value.replace(/[^\d+\s()-]/g, ''),
+                      });
+                      clearAppFieldError('phone');
+                    }}
+                    placeholder="Private Phone Number *"
+                    className={`w-full h-11 pl-10 pr-3 rounded-xl border text-sm focus:outline-none focus:border-[#0509F9] ${
+                      appFieldErrors.phone ? 'border-rose-400' : 'border-slate-200'
+                    }`}
+                  />
+                </div>
+                <FieldError message={appFieldErrors.phone} />
               </div>
 
               <div className="relative">
@@ -392,58 +525,80 @@ export const PartnerPage: React.FC = () => {
               <div>
                 <input
                   type="text"
-                  required
                   value={appForm.idNumber}
-                  onChange={(e) => setAppForm({ ...appForm, idNumber: e.target.value })}
+                  onChange={(e) => {
+                    setAppForm({ ...appForm, idNumber: e.target.value });
+                    clearAppFieldError('idNumber');
+                  }}
                   placeholder="Government ID Number *"
-                  className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                  className={`w-full h-11 px-3 rounded-xl border text-sm ${
+                    appFieldErrors.idNumber ? 'border-rose-400' : 'border-slate-200'
+                  }`}
                 />
+                <FieldError message={appFieldErrors.idNumber} />
               </div>
 
               <div className="sm:col-span-2">
                 <input
                   type="text"
-                  required
                   value={appForm.residentialAddress}
-                  onChange={(e) => setAppForm({ ...appForm, residentialAddress: e.target.value })}
+                  onChange={(e) => {
+                    setAppForm({ ...appForm, residentialAddress: e.target.value });
+                    clearAppFieldError('residentialAddress');
+                  }}
                   placeholder="Residential Address & Areas of Operation *"
-                  className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                  className={`w-full h-11 px-3 rounded-xl border text-sm ${
+                    appFieldErrors.residentialAddress ? 'border-rose-400' : 'border-slate-200'
+                  }`}
                 />
+                <FieldError message={appFieldErrors.residentialAddress} />
               </div>
             </div>
 
             <div>
               <textarea
                 rows={3}
-                required
                 value={appForm.directRelationshipExplanation}
-                onChange={(e) =>
-                  setAppForm({ ...appForm, directRelationshipExplanation: e.target.value })
-                }
+                onChange={(e) => {
+                  setAppForm({ ...appForm, directRelationshipExplanation: e.target.value });
+                  clearAppFieldError('directRelationshipExplanation');
+                }}
                 placeholder="Explain your direct relationship with the property (ownership, direct caretaking mandate, or direct connection to landlord/caretaker)..."
-                className="w-full p-3 rounded-xl border border-slate-200 text-sm"
+                className={`w-full p-3 rounded-xl border text-sm ${
+                  appFieldErrors.directRelationshipExplanation
+                    ? 'border-rose-400'
+                    : 'border-slate-200'
+                }`}
               />
+              <FieldError message={appFieldErrors.directRelationshipExplanation} />
             </div>
 
-            <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={appForm.directAuthAgreed}
-                onChange={(e) => setAppForm({ ...appForm, directAuthAgreed: e.target.checked })}
-                className="mt-0.5"
-              />
-              <span>
-                I agree to the partner terms and confirm I am directly authorised to represent these properties (no intermediary-agent submissions).
-              </span>
-            </label>
+            <div>
+              <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={appForm.directAuthAgreed}
+                  onChange={(e) => {
+                    setAppForm({ ...appForm, directAuthAgreed: e.target.checked });
+                    clearAppFieldError('directAuthAgreed');
+                  }}
+                  className="mt-0.5"
+                />
+                <span>
+                  I agree to the partner terms and confirm I am directly authorised to represent these properties (no intermediary-agent submissions).
+                </span>
+              </label>
+              <FieldError message={appFieldErrors.directAuthAgreed} />
+            </div>
 
             <motion.button
               type="submit"
+              disabled={appSubmitting}
               whileTap={{ scale: 0.98 }}
               transition={SPRING_TACTILE}
-              className="w-full h-11 rounded-full bg-[#0509F9] text-white text-sm font-semibold hover:bg-[#0407d4] transition-colors cursor-pointer"
+              className="w-full h-11 rounded-full bg-[#0509F9] text-white text-sm font-semibold hover:bg-[#0407d4] disabled:opacity-60 transition-colors cursor-pointer"
             >
-              Continue
+              {appSubmitting ? 'Submitting...' : 'Continue'}
             </motion.button>
           </form>
 
@@ -569,6 +724,7 @@ export const PartnerPage: React.FC = () => {
           {activeTab === 'submit' && (
             <form
               onSubmit={handlePropertySubmit}
+              noValidate
               className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4 text-xs"
             >
               <div>
@@ -576,7 +732,7 @@ export const PartnerPage: React.FC = () => {
                   Submit a New Property Listing
                 </h2>
                 <p className="text-slate-500 mt-0.5">
-                  Requires 5–10 photographs and enters <strong>Pending Admin Review</strong>.
+                  New submissions enter <strong>Pending Admin Review</strong> before public listing.
                 </p>
               </div>
 
@@ -595,12 +751,17 @@ export const PartnerPage: React.FC = () => {
                   <label className="block font-semibold text-slate-700 mb-1">Property Title *</label>
                   <input
                     type="text"
-                    required
                     value={propForm.title}
-                    onChange={(e) => setPropForm({ ...propForm, title: e.target.value })}
+                    onChange={(e) => {
+                      setPropForm({ ...propForm, title: e.target.value });
+                      clearPropFieldError('title');
+                    }}
                     placeholder="e.g. Spacious 3-Bed Terrace Duplex in Ikate"
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                    className={`w-full h-10 px-3 rounded-xl border text-sm ${
+                      propFieldErrors.title ? 'border-rose-400' : 'border-slate-200'
+                    }`}
                   />
+                  <FieldError message={propFieldErrors.title} />
                 </div>
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">Category *</label>
@@ -635,41 +796,38 @@ export const PartnerPage: React.FC = () => {
                   <label className="block font-semibold text-slate-700 mb-1">Neighbourhood / Area *</label>
                   <input
                     type="text"
-                    required
                     value={propForm.neighbourhood}
-                    onChange={(e) => setPropForm({ ...propForm, neighbourhood: e.target.value })}
+                    onChange={(e) => {
+                      setPropForm({ ...propForm, neighbourhood: e.target.value });
+                      clearPropFieldError('neighbourhood');
+                    }}
                     placeholder="e.g. Ikate, Lekki"
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                    className={`w-full h-10 px-3 rounded-xl border text-sm ${
+                      propFieldErrors.neighbourhood ? 'border-rose-400' : 'border-slate-200'
+                    }`}
                   />
+                  <FieldError message={propFieldErrors.neighbourhood} />
                 </div>
 
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">Rental Price (₦) *</label>
                   <input
-                    type="number"
-                    required
-                    min={1000}
+                    type="text"
+                    inputMode="numeric"
                     value={propForm.priceNaira}
-                    onChange={(e) => setPropForm({ ...propForm, priceNaira: e.target.value })}
+                    onChange={(e) => {
+                      setPropForm({
+                        ...propForm,
+                        priceNaira: sanitizeNumericInput(e.target.value),
+                      });
+                      clearPropFieldError('priceNaira');
+                    }}
                     placeholder="e.g. 3500000"
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm tabular-nums"
+                    className={`w-full h-10 px-3 rounded-xl border text-sm tabular-nums ${
+                      propFieldErrors.priceNaira ? 'border-rose-400' : 'border-slate-200'
+                    }`}
                   />
-                </div>
-
-                <div>
-                  <label className="block font-semibold text-slate-700 mb-1">
-                    Property Photographs Count * (Must be 5–10)
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={15}
-                    value={propForm.selectedImagesCount}
-                    onChange={(e) =>
-                      setPropForm({ ...propForm, selectedImagesCount: Number(e.target.value) })
-                    }
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm tabular-nums"
-                  />
+                  <FieldError message={propFieldErrors.priceNaira} />
                 </div>
 
                 <div>
@@ -696,22 +854,47 @@ export const PartnerPage: React.FC = () => {
               </div>
 
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">Property Description</label>
+                <label className="block font-semibold text-slate-700 mb-1">Property Description *</label>
                 <textarea
                   rows={3}
                   value={propForm.description}
-                  onChange={(e) => setPropForm({ ...propForm, description: e.target.value })}
-                  className="w-full p-3 rounded-xl border border-slate-200 text-sm"
+                  onChange={(e) => {
+                    setPropForm({ ...propForm, description: e.target.value });
+                    clearPropFieldError('description');
+                  }}
+                  placeholder="Describe the property layout, utilities, estate security, and nearby landmarks..."
+                  className={`w-full p-3 rounded-xl border text-sm ${
+                    propFieldErrors.description ? 'border-rose-400' : 'border-slate-200'
+                  }`}
+                />
+                <FieldError message={propFieldErrors.description} />
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-[#F6F7FB] border border-slate-200 space-y-2.5">
+                <p className="font-semibold text-slate-800">Property Photographs *</p>
+                <PropertyImageManager
+                  images={propForm.images}
+                  onChange={(nextImages) => {
+                    setPropForm((prev) => ({ ...prev, images: nextImages }));
+                    clearPropFieldError('images');
+                  }}
+                  error={propFieldErrors.images}
+                  onClearError={() => clearPropFieldError('images')}
+                  onLoadSamplePhotos={() => {
+                    setPropForm((prev) => ({ ...prev, images: PARTNER_SAMPLE_GALLERY }));
+                    clearPropFieldError('images');
+                  }}
                 />
               </div>
 
               <motion.button
                 type="submit"
+                disabled={propSubmitting}
                 whileTap={{ scale: 0.97 }}
                 transition={SPRING_TACTILE}
-                className="px-6 h-10 rounded-full bg-[#0509F9] text-white text-xs font-semibold hover:bg-[#0407d4] transition-colors cursor-pointer"
+                className="px-6 h-10 rounded-full bg-[#0509F9] text-white text-xs font-semibold hover:bg-[#0407d4] disabled:opacity-60 transition-colors cursor-pointer"
               >
-                Submit Listing for Admin Review
+                {propSubmitting ? 'Submitting...' : 'Submit Listing for Admin Review'}
               </motion.button>
             </form>
           )}
@@ -742,29 +925,37 @@ export const PartnerPage: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {[...partnerSubmittedProperties, ...properties.slice(0, 3)].map((item) => (
-                      <tr key={item.id} className="hover:bg-slate-50">
-                        <td className="py-3 px-4 font-mono text-slate-600">{item.referenceId}</td>
-                        <td className="py-3 px-4 font-semibold text-slate-900">{item.title}</td>
-                        <td className="py-3 px-4 text-slate-600">
-                          {item.neighbourhood}, {item.state}
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono font-semibold tabular-nums">
-                          {formatNaira(item.priceNaira)}
-                        </td>
-                        <td className="py-3 px-4">
-                          <span
-                            className={`text-xs font-semibold ${
-                              item.approvalStatus === 'Approved'
-                                ? 'text-emerald-700'
-                                : 'text-amber-700'
-                            }`}
-                          >
-                            {item.approvalStatus}
-                          </span>
+                    {partnerManagedListings.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="py-8 px-4 text-center text-slate-500">
+                          No properties submitted under your partner account yet.
                         </td>
                       </tr>
-                    ))}
+                    ) : (
+                      partnerManagedListings.map((item) => (
+                        <tr key={item.id} className="hover:bg-slate-50">
+                          <td className="py-3 px-4 font-mono text-slate-600">{item.referenceId}</td>
+                          <td className="py-3 px-4 font-semibold text-slate-900">{item.title}</td>
+                          <td className="py-3 px-4 text-slate-600">
+                            {item.neighbourhood}, {item.state}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono font-semibold tabular-nums">
+                            {formatNaira(item.priceNaira)}
+                          </td>
+                          <td className="py-3 px-4">
+                            <span
+                              className={`text-xs font-semibold ${
+                                item.approvalStatus === 'Approved'
+                                  ? 'text-emerald-700'
+                                  : 'text-amber-700'
+                              }`}
+                            >
+                              {item.approvalStatus}
+                            </span>
+                          </td>
+                        </tr>
+                      ))
+                    )}
                   </tbody>
                 </table>
               </div>

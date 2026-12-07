@@ -1,19 +1,34 @@
 import React, { useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
-  ArrowRight,
+  ArrowLeft,
   Building2,
+  Eye,
+  EyeOff,
+  Loader2,
   Lock,
   Mail,
   ShieldCheck,
-  Users,
+  X,
 } from 'lucide-react';
-import { AnimatePresence, motion } from 'motion/react';
-import { SyntoniaLogo } from '../components/common/SyntoniaLogo';
-import { GlobalBackButton } from '../components/common/GlobalBackButton';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { useSyntonia } from '../context/SyntoniaContext';
-import { calculateAgeFromDob, NIGERIAN_STATES } from '../utils/format';
-import { EASE_SMOOTH, FormFeedbackBanner, SPRING_TACTILE } from '../components/common/MotionPrimitives';
+import { SyntoniaAppIcon } from '../components/auth/SyntoniaAppIcon';
+import {
+  AuthSignUpFieldErrors,
+  initiateGoogleOAuth,
+  submitLogin,
+  submitPasswordReset,
+  submitSignUp,
+  validateSignUpFieldErrors,
+} from '../services/authService';
+import {
+  AnimatedModal,
+  EASE_SMOOTH,
+  FormFeedbackBanner,
+  SPRING_TACTILE,
+} from '../components/common/MotionPrimitives';
+import { FieldError } from '../components/common/ValidationMessage';
 
 type AuthScreenMode = 'welcome' | 'register' | 'login' | 'forgot-password' | 'verify-email';
 
@@ -28,584 +43,991 @@ export const AuthPage: React.FC = () => {
       : 'welcome';
 
   const navigate = useNavigate();
-  const { loginDemo, registerDemo, switchDemoAccount } = useSyntonia();
+  const prefersReduced = useReducedMotion();
+  const { switchDemoAccount, syncAuthUser } = useSyntonia();
 
-  // Registration state
-  const [fullName, setFullName] = useState('');
-  const [username, setUsername] = useState('');
+  // Sign-Up state
+  const [firstName, setFirstName] = useState('');
+  const [lastName, setLastName] = useState('');
   const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
+  const [phone, setPhone] = useState('');
   const [dob, setDob] = useState('');
-  const [stateValue, setStateValue] = useState('Lagos');
-  const [promoCode, setPromoCode] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showRegPassword, setShowRegPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [acceptedTerms, setAcceptedTerms] = useState(false);
-  const [regError, setRegError] = useState<string | null>(null);
+  const [showTermsModal, setShowTermsModal] = useState(false);
+  const [regSubmitting, setRegSubmitting] = useState(false);
+  const [regErrors, setRegErrors] = useState<AuthSignUpFieldErrors>({});
+  const [regFeedback, setRegFeedback] = useState<{
+    type: 'error' | 'info' | 'success';
+    message: string;
+  } | null>(null);
 
-  // Login state
-  const [loginEmail, setLoginEmail] = useState('adaeze.chukwu@example.ng');
+  // Log-In state
+  const [loginIdentifier, setLoginIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
-  const [loginError, setLoginError] = useState<string | null>(null);
+  const [showLoginPassword, setShowLoginPassword] = useState(false);
+  const [loginSubmitting, setLoginSubmitting] = useState(false);
+  const [demoSwitching, setDemoSwitching] = useState<string | null>(null);
+  const [loginFeedback, setLoginFeedback] = useState<{
+    type: 'error' | 'info' | 'success';
+    message: string;
+  } | null>(null);
 
-  // Forgot password state
+  // Forgot Password state
   const [resetEmail, setResetEmail] = useState('');
-  const [resetSent, setResetSent] = useState(false);
+  const [resetSubmitting, setResetSubmitting] = useState(false);
+  const [resetFeedback, setResetFeedback] = useState<{
+    type: 'error' | 'info' | 'success';
+    message: string;
+  } | null>(null);
 
-  // Verification resend feedback
-  const [resendMessage, setResendMessage] = useState<string | null>(null);
-
-  const handleRegisterSubmit = (e: React.FormEvent) => {
+  const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setRegError(null);
+    if (regSubmitting) return;
+    setRegFeedback(null);
 
-    if (!fullName.trim() || !username.trim() || !email.trim() || password.length < 8) {
-      setRegError('Complete your full name, username, unique email address, and a password of at least 8 characters.');
-      return;
-    }
-
-    const age = calculateAgeFromDob(dob);
-    if (age === null) {
-      setRegError('Enter your date of birth to verify eligibility.');
-      return;
-    }
-    if (age < 18) {
-      setRegError(
-        'Access denied: Syntonía accounts are restricted to adults aged 18 years and above. This rule will also be enforced server-side.'
-      );
-      return;
-    }
-
-    if (!promoCode.trim()) {
-      setRegError('Promotional code is mandatory. Enter a valid referral code or type NONE if you do not have one.');
-      return;
-    }
-
-    if (!acceptedTerms) {
-      setRegError('You must read and actively accept Syntonía Terms and Conditions to continue.');
-      return;
-    }
-
-    registerDemo({
-      fullName: fullName.trim(),
-      username: username.trim(),
-      email: email.trim(),
-      state: stateValue,
-      promoCode: promoCode.trim(),
+    const fieldErrors = validateSignUpFieldErrors({
+      firstName,
+      lastName,
+      email,
+      phone,
+      password,
+      confirmPassword,
+      dob,
+      acceptedTerms,
     });
-    navigate('/auth/verify-email');
+    if (Object.keys(fieldErrors).length > 0) {
+      setRegErrors(fieldErrors);
+      return;
+    }
+
+    setRegErrors({});
+    setRegSubmitting(true);
+
+    try {
+      const result = await submitSignUp({
+        firstName,
+        lastName,
+        email,
+        phone,
+        password,
+        confirmPassword,
+        dob,
+        acceptedTerms,
+      });
+
+      if (result.error) {
+        setRegFeedback({ type: 'error', message: result.error });
+        return;
+      }
+      if (result.ok && result.user) {
+        await syncAuthUser(result.user);
+        navigate(result.destination || '/onboarding/username', { replace: true });
+        return;
+      }
+      if (result.requiresVerification) {
+        navigate('/auth/verify-email');
+        return;
+      }
+      if (result.info) {
+        setRegFeedback({ type: 'info', message: result.info });
+      }
+    } finally {
+      setRegSubmitting(false);
+    }
   };
 
-  const handleLoginSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    setLoginError(null);
-    if (!loginEmail.trim() || !loginPassword.trim()) {
-      setLoginError('Enter both your registered email address and password.');
+  const handleGoogleContinue = async () => {
+    setRegFeedback(null);
+    const result = await initiateGoogleOAuth();
+    if (result.ok && result.user) {
+      await syncAuthUser(result.user);
+      navigate(result.destination || '/', { replace: true });
       return;
     }
-    loginDemo(loginEmail.trim());
-    navigate('/');
+    if (result.error) {
+      setRegFeedback({ type: 'error', message: result.error });
+      return;
+    }
+    if (result.info) {
+      setRegFeedback({ type: 'info', message: result.info });
+    }
+  };
+
+  const handleLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (loginSubmitting) return;
+    setLoginFeedback(null);
+    setLoginSubmitting(true);
+
+    try {
+      const result = await submitLogin({
+        identifier: loginIdentifier,
+        password: loginPassword,
+      });
+
+      if (result.error) {
+        setLoginFeedback({ type: 'error', message: result.error });
+        return;
+      }
+      if (result.ok && result.user) {
+        await syncAuthUser(result.user);
+        navigate(result.destination || '/', { replace: true });
+        return;
+      }
+      if (result.info) {
+        setLoginFeedback({ type: 'info', message: result.info });
+      }
+    } finally {
+      setLoginSubmitting(false);
+    }
+  };
+
+  const handleForgotSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (resetSubmitting) return;
+    setResetFeedback(null);
+    setResetSubmitting(true);
+
+    try {
+      const result = await submitPasswordReset(resetEmail);
+      if (result.error) {
+        setResetFeedback({ type: 'error', message: result.error });
+        return;
+      }
+      if (result.ok) {
+        setResetFeedback({
+          type: 'success',
+          message:
+            result.info ||
+            'A password recovery link has been sent to your registered email address.',
+        });
+        return;
+      }
+      if (result.info) {
+        setResetFeedback({ type: 'info', message: result.info });
+      }
+    } finally {
+      setResetSubmitting(false);
+    }
+  };
+
+  const handleDemoEnter = async (
+    modeKey: 'tenant' | 'approved-partner' | 'admin' | 'new-onboarding',
+    targetPath: string,
+    role?: 'Landlord'
+  ) => {
+    if (demoSwitching) return;
+    setDemoSwitching(modeKey);
+    try {
+      await switchDemoAccount(modeKey, role);
+      navigate(targetPath, { replace: true });
+    } finally {
+      setDemoSwitching(null);
+    }
   };
 
   return (
-    <div className="min-h-screen bg-[#F6F7FB] flex flex-col lg:flex-row">
-      {/* Left Brand Context Panel */}
-      <div className="lg:w-[44%] bg-[#0B1238] text-white p-6 sm:p-10 lg:p-12 flex flex-col justify-between">
-        <div>
-          <Link to="/" className="inline-block">
-            <SyntoniaLogo variant="dark" />
-          </Link>
+    <div className="min-h-[100dvh] bg-white text-slate-900 flex flex-col">
+      <AnimatePresence mode="wait">
+        {activeMode === 'welcome' && (
+          <motion.main
+            key="welcome"
+            initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 10 }}
+            animate={prefersReduced ? { opacity: 1 } : { opacity: 1, y: 0 }}
+            exit={prefersReduced ? { opacity: 0 } : { opacity: 0, y: -8 }}
+            transition={{ duration: 0.22, ease: EASE_SMOOTH }}
+            className="flex-1 flex flex-col justify-between w-full max-w-[440px] mx-auto px-6 py-8 sm:py-12"
+          >
+            {/* Top spacer to keep center hero optically balanced on mobile */}
+            <div className="h-6 sm:h-8" aria-hidden="true" />
 
-          <div className="mt-10 lg:mt-14 max-w-md">
-            <p className="text-xs font-medium text-blue-300 uppercase tracking-wider">
-              Nigerian PropTech & Community Ecosystem
-            </p>
-            <h1 className="mt-2 font-display font-bold text-2xl sm:text-3xl leading-tight text-balance">
-              Rent with clarity, find trusted roommates, and belong to a real community.
-            </h1>
-            <p className="mt-3 text-sm text-slate-300 leading-relaxed">
-              One account gives you access to property discovery, roommate matching, tenant advocacy support, and daily youth conversations.
-            </p>
-          </div>
+            <div className="flex flex-col items-center text-center">
+              <SyntoniaAppIcon size="lg" />
 
-          <div className="mt-8 grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-1 gap-4 max-w-md">
-            <div className="flex items-start gap-3 p-3.5 rounded-xl bg-white/5 border border-white/10">
-              <Building2 className="w-5 h-5 text-blue-300 shrink-0 mt-0.5" />
-              <div>
-                <p className="text-sm font-semibold">Direct Property Discovery</p>
-                <p className="text-xs text-slate-300 mt-0.5">
-                  Apartments, shortlets, offices, and shops managed through official Syntonía channels.
-                </p>
+              <img
+                src="/assets/Syntonia_Blue_Logo_Mark.png"
+                alt="Syntonía"
+                className="mt-5 h-7 sm:h-8 w-auto object-contain select-none"
+              />
+
+              <p className="mt-4 text-[15px] text-slate-600 leading-relaxed max-w-[330px]">
+                Find your space. Connect with people. Rent with confidence.
+              </p>
+
+              <div className="w-full mt-9 space-y-3">
+                <motion.div whileTap={{ scale: 0.985 }} transition={SPRING_TACTILE}>
+                  <Link
+                    to="/auth/register"
+                    className="w-full h-12 rounded-full bg-[#0509F9] hover:bg-[#0407d4] text-white font-semibold text-[15px] flex items-center justify-center transition-colors shadow-sm shadow-[#0509F9]/20"
+                  >
+                    Create New Account
+                  </Link>
+                </motion.div>
+
+                <motion.div whileTap={{ scale: 0.985 }} transition={SPRING_TACTILE}>
+                  <Link
+                    to="/auth/login"
+                    className="w-full h-12 rounded-full bg-white border border-[#0509F9] hover:bg-[#EEF1FF]/50 text-[#0509F9] font-semibold text-[15px] flex items-center justify-center transition-colors"
+                  >
+                    Log In
+                  </Link>
+                </motion.div>
               </div>
             </div>
-            <div className="flex items-start gap-3 p-3.5 rounded-xl bg-white/5 border border-white/10">
-              <Users className="w-5 h-5 text-blue-300 shrink-0 mt-0.5" />
-              <div>
-                <p className="text-sm font-semibold">Community & Roommates</p>
-                <p className="text-xs text-slate-300 mt-0.5">
-                  Connect with compatible roommates and explore jobs, campus life, and Pulse status.
-                </p>
-              </div>
+
+            <footer className="pt-6 text-center">
+              <p className="text-xs font-medium text-[#0509F9]/80 tracking-tight">
+                The Smarter Way to Rent.
+              </p>
+            </footer>
+          </motion.main>
+        )}
+
+        {activeMode === 'register' && (
+          <motion.div
+            key="register"
+            initial={prefersReduced ? { opacity: 0 } : { opacity: 0, x: 14 }}
+            animate={prefersReduced ? { opacity: 1 } : { opacity: 1, x: 0 }}
+            exit={prefersReduced ? { opacity: 0 } : { opacity: 0, x: -12 }}
+            transition={{ duration: 0.22, ease: EASE_SMOOTH }}
+            className="flex-1 flex flex-col w-full max-w-[460px] mx-auto px-5 sm:px-6 pb-10"
+          >
+            <header className="h-14 flex items-center justify-between pt-2">
+              <button
+                type="button"
+                onClick={() => navigate('/auth')}
+                aria-label="Back to Welcome"
+                className="w-11 h-11 -ml-2 rounded-full flex items-center justify-center text-slate-700 hover:bg-slate-100 active:scale-95 transition-all cursor-pointer"
+              >
+                <ArrowLeft className="w-5 h-5" />
+              </button>
+              <SyntoniaAppIcon size="sm" />
+              <div className="w-11" aria-hidden="true" />
+            </header>
+
+            <div className="mt-3 mb-5">
+              <h1 className="font-display font-bold text-2xl text-slate-950 tracking-tight">
+                Create New Account
+              </h1>
             </div>
-            <div className="flex items-start gap-3 p-3.5 rounded-xl bg-white/5 border border-white/10">
-              <ShieldCheck className="w-5 h-5 text-blue-300 shrink-0 mt-0.5" />
-              <div>
-                <p className="text-sm font-semibold">Tenant Advocacy</p>
-                <p className="text-xs text-slate-300 mt-0.5">
-                  Log tenancy issues with trackable reference IDs beyond payment.
-                </p>
-              </div>
-            </div>
-          </div>
-        </div>
 
-        <div className="mt-8 pt-6 border-t border-white/10 text-xs text-slate-400">
-          Demonstration Auth Preview · Backend database, unique-email enforcement, and server-side 18+ checks connect with Supabase in Phase 2.
-        </div>
-      </div>
+            <form onSubmit={handleRegisterSubmit} noValidate className="space-y-4">
+              {regFeedback && (
+                <FormFeedbackBanner
+                  type={regFeedback.type}
+                  message={regFeedback.message}
+                />
+              )}
 
-      {/* Right Interactive Auth Form Panel */}
-      <div className="flex-1 flex items-center justify-center p-5 sm:p-8 lg:p-12">
-        <div className="w-full max-w-lg bg-white border border-slate-200 rounded-2xl p-6 sm:p-8">
-          <div className="mb-4">
-            <GlobalBackButton />
-          </div>
-          {/* Navigation Tabs across Auth States */}
-          <div className="flex flex-wrap items-center gap-2 pb-5 mb-6 border-b border-slate-100">
-            {[
-              { id: 'welcome', label: 'Welcome', path: '/auth' },
-              { id: 'register', label: 'Create Account', path: '/auth/register' },
-              { id: 'login', label: 'Sign In', path: '/auth/login' },
-              { id: 'forgot-password', label: 'Reset Password', path: '/auth/forgot-password' },
-              { id: 'verify-email', label: 'Verify Email', path: '/auth/verify-email' },
-            ].map((tab) => {
-              const isActive = activeMode === tab.id;
-              return (
-                <Link
-                  key={tab.id}
-                  to={tab.path}
-                  className={`relative px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
-                    isActive
-                      ? 'text-white'
-                      : 'bg-slate-100 text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  {isActive && (
-                    <motion.span
-                      layoutId="auth-mode-tab"
-                      transition={SPRING_TACTILE}
-                      className="absolute inset-0 rounded-lg bg-[#0509F9]"
-                    />
-                  )}
-                  <span className="relative z-10">{tab.label}</span>
-                </Link>
-              );
-            })}
-          </div>
-
-          <AnimatePresence mode="wait">
-            <motion.div
-              key={activeMode}
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -6 }}
-              transition={{ duration: 0.18, ease: EASE_SMOOTH }}
-            >
-          {activeMode === 'welcome' && (
-            <div className="space-y-5">
-              <div>
-                <h2 className="font-display font-bold text-2xl text-slate-900">
-                  Welcome to Syntonía
-                </h2>
-                <p className="mt-1.5 text-sm text-slate-600">
-                  Choose how you want to continue. General users can browse properties, match with roommates, and join the community. Landlords, caretakers, and direct agents apply separately via the Partner Portal.
-                </p>
-              </div>
-
-              <div className="space-y-3">
-                <Link
-                  to="/auth/register"
-                  className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl bg-[#0509F9] text-white font-semibold text-sm hover:bg-[#0407d4] transition-colors"
-                >
-                  <span>Create General Account</span>
-                  <ArrowRight className="w-4 h-4" />
-                </Link>
-                <Link
-                  to="/auth/login"
-                  className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl border border-slate-200 text-slate-900 font-semibold text-sm hover:border-[#0509F9] transition-colors"
-                >
-                  <span>Sign In to Existing Account</span>
-                  <ArrowRight className="w-4 h-4 text-slate-400" />
-                </Link>
-                <Link
-                  to="/partner"
-                  className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl bg-slate-50 border border-slate-200 text-slate-800 font-medium text-sm hover:bg-slate-100 transition-colors"
-                >
-                  <span>Apply as a Property Partner (Landlord / Direct Caretaker / Direct Agent)</span>
-                  <ArrowRight className="w-4 h-4 text-slate-400" />
-                </Link>
-              </div>
-
-              <div className="pt-2">
-                <Link
-                  to="/"
-                  className="text-xs font-semibold text-[#0509F9] hover:underline"
-                >
-                  Continue exploring demonstration app without signing in
-                </Link>
-              </div>
-            </div>
-          )}
-
-          {activeMode === 'register' && (
-            <form onSubmit={handleRegisterSubmit} className="space-y-4">
-              <div>
-                <h2 className="font-display font-bold text-xl text-slate-900">
-                  Create your Syntonía account
-                </h2>
-                <p className="text-xs text-slate-500 mt-1">
-                  Adults 18+ only. One unique email address per account.
-                </p>
-              </div>
-
-              <FormFeedbackBanner type="error" message={regError} />
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Full Name *
+                  <label
+                    htmlFor="reg-first-name"
+                    className="block text-xs font-semibold text-slate-700 mb-1.5"
+                  >
+                    First name
                   </label>
                   <input
+                    id="reg-first-name"
                     type="text"
+                    autoComplete="given-name"
                     required
-                    value={fullName}
-                    onChange={(e) => setFullName(e.target.value)}
-                    placeholder="e.g. Adaeze Chukwu"
-                    className="w-full h-10 px-3 rounded-lg border border-slate-200 text-sm focus:outline-none focus:border-[#0509F9]"
+                    value={firstName}
+                    onChange={(e) => {
+                      setFirstName(e.target.value);
+                      if (regErrors.firstName) setRegErrors((prev) => ({ ...prev, firstName: undefined }));
+                    }}
+                    placeholder="First name"
+                    className="w-full h-11 px-3.5 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0509F9] focus:ring-2 focus:ring-[#0509F9]/15 transition-all"
                   />
+                  <FieldError message={regErrors.firstName} />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Username *
+                  <label
+                    htmlFor="reg-last-name"
+                    className="block text-xs font-semibold text-slate-700 mb-1.5"
+                  >
+                    Last name
                   </label>
                   <input
+                    id="reg-last-name"
                     type="text"
+                    autoComplete="family-name"
                     required
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
-                    placeholder="e.g. adaeze_c"
-                    className="w-full h-10 px-3 rounded-lg border border-slate-200 text-sm focus:outline-none focus:border-[#0509F9]"
+                    value={lastName}
+                    onChange={(e) => {
+                      setLastName(e.target.value);
+                      if (regErrors.lastName) setRegErrors((prev) => ({ ...prev, lastName: undefined }));
+                    }}
+                    placeholder="Last name"
+                    className="w-full h-11 px-3.5 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0509F9] focus:ring-2 focus:ring-[#0509F9]/15 transition-all"
                   />
+                  <FieldError message={regErrors.lastName} />
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Email Address * (One email per account)
+                <label
+                  htmlFor="reg-email"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
+                  Email address
                 </label>
                 <input
+                  id="reg-email"
                   type="email"
+                  autoComplete="email"
                   required
                   value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="you@example.ng"
-                  className="w-full h-10 px-3 rounded-lg border border-slate-200 text-sm focus:outline-none focus:border-[#0509F9]"
+                  onChange={(e) => {
+                    setEmail(e.target.value);
+                    if (regErrors.email) setRegErrors((prev) => ({ ...prev, email: undefined }));
+                  }}
+                  placeholder="you@example.com"
+                  className="w-full h-11 px-3.5 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0509F9] focus:ring-2 focus:ring-[#0509F9]/15 transition-all"
                 />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Date of Birth * (18+ required)
-                  </label>
-                  <input
-                    type="date"
-                    required
-                    value={dob}
-                    onChange={(e) => setDob(e.target.value)}
-                    className="w-full h-10 px-3 rounded-lg border border-slate-200 text-sm focus:outline-none focus:border-[#0509F9]"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    State of Residence *
-                  </label>
-                  <select
-                    value={stateValue}
-                    onChange={(e) => setStateValue(e.target.value)}
-                    className="w-full h-10 px-3 rounded-lg border border-slate-200 text-sm bg-white focus:outline-none focus:border-[#0509F9]"
-                  >
-                    {NIGERIAN_STATES.map((st) => (
-                      <option key={st} value={st}>
-                        {st}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                <FieldError message={regErrors.email} />
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Password * (min. 8 characters)
+                <label
+                  htmlFor="reg-phone"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
+                  Phone number
                 </label>
                 <input
-                  type="password"
+                  id="reg-phone"
+                  type="tel"
+                  autoComplete="tel"
+                  inputMode="tel"
                   required
-                  minLength={8}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Create a strong password"
-                  className="w-full h-10 px-3 rounded-lg border border-slate-200 text-sm focus:outline-none focus:border-[#0509F9]"
+                  value={phone}
+                  onChange={(e) => {
+                    setPhone(e.target.value.replace(/[^0-9+\s()-]/g, ''));
+                    if (regErrors.phone) setRegErrors((prev) => ({ ...prev, phone: undefined }));
+                  }}
+                  placeholder="0801 234 5678"
+                  className="w-full h-11 px-3.5 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0509F9] focus:ring-2 focus:ring-[#0509F9]/15 transition-all"
                 />
+                <FieldError message={regErrors.phone} />
               </div>
 
-              {/* Mandatory Promo Code Field with NONE guidance */}
-              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
-                <div className="flex items-center justify-between gap-2 mb-1">
-                  <label className="block text-xs font-semibold text-slate-800">
-                    Promotional / Referral Code *
-                  </label>
+              <div>
+                <label
+                  htmlFor="reg-dob"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
+                  Date of birth
+                </label>
+                <input
+                  id="reg-dob"
+                  type="date"
+                  autoComplete="bday"
+                  required
+                  value={dob}
+                  onChange={(e) => {
+                    setDob(e.target.value);
+                    if (regErrors.dob) setRegErrors((prev) => ({ ...prev, dob: undefined }));
+                  }}
+                  className="w-full h-11 px-3.5 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 focus:outline-none focus:border-[#0509F9] focus:ring-2 focus:ring-[#0509F9]/15 transition-all"
+                />
+                <FieldError message={regErrors.dob} />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="reg-password"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
+                  Password
+                </label>
+                <div className="relative">
+                  <input
+                    id="reg-password"
+                    type={showRegPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    required
+                    minLength={8}
+                    value={password}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      if (regErrors.password) setRegErrors((prev) => ({ ...prev, password: undefined }));
+                    }}
+                    placeholder="Create a password"
+                    className="w-full h-11 pl-3.5 pr-12 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0509F9] focus:ring-2 focus:ring-[#0509F9]/15 transition-all"
+                  />
                   <button
                     type="button"
-                    onClick={() => setPromoCode('NONE')}
-                    className="text-[11px] font-semibold text-[#0509F9] hover:underline cursor-pointer"
+                    onClick={() => setShowRegPassword((v) => !v)}
+                    aria-label={showRegPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-0 top-0 h-11 w-11 flex items-center justify-center text-slate-500 hover:text-slate-800 cursor-pointer"
                   >
-                    Use NONE
+                    {showRegPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
-                <p className="text-[11px] text-slate-600 mb-2">
-                  Enter your agent or influencer code. If you do not have one, enter <strong className="font-mono">NONE</strong>.
-                </p>
-                <input
-                  type="text"
-                  required
-                  value={promoCode}
-                  onChange={(e) => setPromoCode(e.target.value)}
-                  placeholder="Enter code or NONE"
-                  className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-sm font-mono uppercase focus:outline-none focus:border-[#0509F9]"
-                />
+                <FieldError message={regErrors.password} />
               </div>
 
-              {/* Scrollable Terms & Conditions */}
               <div>
-                <p className="text-xs font-semibold text-slate-700 mb-1">
-                  Syntonía Terms & Conditions (Scroll to review)
-                </p>
-                <div className="h-28 overflow-y-auto p-3 rounded-lg border border-slate-200 bg-slate-50 text-[11px] text-slate-600 leading-relaxed space-y-1.5">
-                  <p>1. Eligibility: Users must be at least 18 years old. One email address is restricted to a single account.</p>
-                  <p>2. Property Transactions: All rental payments must go through Syntonía designated channels. Private side-payments outside the platform are not covered by rental protections.</p>
-                  <p>3. Tenant Advocacy: Syntonía advocates for tenants based on agreed terms and partner cooperation, without guaranteeing specific third-party outcomes.</p>
-                  <p>4. Pulse Reputation: Pulse is a non-monetary community reputation metric with zero cash value and cannot be withdrawn or traded.</p>
-                  <p>5. Community Conduct: Harassment, fraud, duplicate listings, and spam result in suspension and review.</p>
+                <label
+                  htmlFor="reg-confirm-password"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
+                  Confirm password
+                </label>
+                <div className="relative">
+                  <input
+                    id="reg-confirm-password"
+                    type={showConfirmPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    required
+                    minLength={8}
+                    value={confirmPassword}
+                    onChange={(e) => {
+                      setConfirmPassword(e.target.value);
+                      if (regErrors.confirmPassword) {
+                        setRegErrors((prev) => ({ ...prev, confirmPassword: undefined }));
+                      }
+                    }}
+                    placeholder="Re-enter your password"
+                    className="w-full h-11 pl-3.5 pr-12 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0509F9] focus:ring-2 focus:ring-[#0509F9]/15 transition-all"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmPassword((v) => !v)}
+                    aria-label={
+                      showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'
+                    }
+                    className="absolute right-0 top-0 h-11 w-11 flex items-center justify-center text-slate-500 hover:text-slate-800 cursor-pointer"
+                  >
+                    {showConfirmPassword ? (
+                      <EyeOff className="w-4 h-4" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                  </button>
                 </div>
-                <label className="mt-2.5 flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer">
+                <FieldError message={regErrors.confirmPassword} />
+              </div>
+
+              <div className="pt-1">
+                <label className="flex items-start gap-3 text-xs text-slate-700 leading-relaxed cursor-pointer">
                   <input
                     type="checkbox"
                     checked={acceptedTerms}
-                    onChange={(e) => setAcceptedTerms(e.target.checked)}
-                    className="mt-0.5 rounded border-slate-300 text-[#0509F9] focus:ring-[#0509F9]"
+                    onChange={(e) => {
+                      setAcceptedTerms(e.target.checked);
+                      if (regErrors.acceptedTerms) {
+                        setRegErrors((prev) => ({ ...prev, acceptedTerms: undefined }));
+                      }
+                    }}
+                    className="mt-0.5 w-4 h-4 rounded border-slate-300 text-[#0509F9] focus:ring-[#0509F9] shrink-0"
                   />
                   <span>
-                    I confirm I am 18+ years old and actively accept Syntonía Terms and Conditions (v1.0).
+                    I confirm I am at least 18 years old and agree to Syntonía&apos;s{' '}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        setShowTermsModal(true);
+                      }}
+                      className="font-semibold text-[#0509F9] hover:underline cursor-pointer"
+                    >
+                      Terms of Service and Privacy Policy
+                    </button>
+                    .
                   </span>
                 </label>
+                <FieldError message={regErrors.acceptedTerms} />
               </div>
 
               <motion.button
                 type="submit"
-                whileTap={{ scale: 0.98 }}
+                disabled={regSubmitting}
+                whileTap={{ scale: 0.985 }}
                 transition={SPRING_TACTILE}
-                className="w-full h-11 rounded-xl bg-[#0509F9] text-white font-semibold text-sm hover:bg-[#0407d4] transition-colors cursor-pointer"
+                className="w-full h-12 rounded-full bg-[#0509F9] hover:bg-[#0407d4] disabled:opacity-60 text-white font-semibold text-[15px] flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >
-                Create Account (Demo Preview)
+                {regSubmitting ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Creating account...</span>
+                  </>
+                ) : (
+                  <span>Create Account</span>
+                )}
               </motion.button>
             </form>
-          )}
 
-          {activeMode === 'login' && (
-            <form onSubmit={handleLoginSubmit} className="space-y-4">
+            <div className="my-4 flex items-center gap-3">
+              <div className="h-px flex-1 bg-slate-200" />
+              <span className="text-xs font-medium text-slate-400 uppercase tracking-wider">
+                or
+              </span>
+              <div className="h-px flex-1 bg-slate-200" />
+            </div>
+
+            <motion.button
+              type="button"
+              onClick={handleGoogleContinue}
+              whileTap={{ scale: 0.985 }}
+              transition={SPRING_TACTILE}
+              className="w-full h-12 rounded-full bg-white border border-slate-200 hover:border-slate-300 hover:bg-slate-50 text-slate-800 font-semibold text-[15px] flex items-center justify-center gap-2.5 transition-colors cursor-pointer"
+            >
+              <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="#4285F4"
+                  d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                />
+                <path
+                  fill="#34A853"
+                  d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+                />
+                <path
+                  fill="#FBBC05"
+                  d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+                />
+                <path
+                  fill="#EA4335"
+                  d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+                />
+              </svg>
+              <span>Continue with Google</span>
+            </motion.button>
+
+            <div className="mt-6 text-center text-sm text-slate-600">
+              Already have an account?{' '}
+              <Link to="/auth/login" className="font-semibold text-[#0509F9] hover:underline">
+                Log In
+              </Link>
+            </div>
+          </motion.div>
+        )}
+
+        {activeMode === 'login' && (
+          <motion.div
+            key="login"
+            initial={prefersReduced ? { opacity: 0 } : { opacity: 0, x: 14 }}
+            animate={prefersReduced ? { opacity: 1 } : { opacity: 1, x: 0 }}
+            exit={prefersReduced ? { opacity: 0 } : { opacity: 0, x: -12 }}
+            transition={{ duration: 0.22, ease: EASE_SMOOTH }}
+            className="flex-1 flex flex-col w-full max-w-[440px] mx-auto px-5 sm:px-6 pb-10"
+          >
+            <header className="h-14 flex items-center justify-between pt-2">
+              <button
+                type="button"
+                onClick={() => navigate('/auth')}
+                aria-label="Back to Welcome"
+                className="w-11 h-11 -ml-2 rounded-full flex items-center justify-center text-slate-700 hover:bg-slate-100 active:scale-95 transition-all cursor-pointer"
+              >
+                <ArrowLeft className="w-5 h-5" />
+              </button>
+              <div className="w-11" aria-hidden="true" />
+            </header>
+
+            <div className="mt-2 mb-7 flex flex-col items-center text-center">
+              <SyntoniaAppIcon size="md" />
+              <h1 className="mt-4 font-display font-bold text-2xl text-slate-950 tracking-tight">
+                Log in to Syntonía
+              </h1>
+            </div>
+
+            <form onSubmit={handleLoginSubmit} noValidate className="space-y-4">
+              {loginFeedback && (
+                <FormFeedbackBanner
+                  type={loginFeedback.type}
+                  message={loginFeedback.message}
+                />
+              )}
+
               <div>
-                <h2 className="font-display font-bold text-xl text-slate-900">
-                  Sign in to Syntonía
-                </h2>
-                <p className="text-xs text-slate-500 mt-1">
-                  Normal session security applies. Rate-limiting protects accounts without locking out legitimate logins.
-                </p>
-              </div>
-
-              <FormFeedbackBanner type="error" message={loginError} />
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Email Address
+                <label
+                  htmlFor="login-identifier"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
+                  Email address or phone number
                 </label>
                 <input
-                  type="email"
+                  id="login-identifier"
+                  type="text"
+                  autoComplete="username"
                   required
-                  value={loginEmail}
-                  onChange={(e) => setLoginEmail(e.target.value)}
-                  className="w-full h-10 px-3 rounded-lg border border-slate-200 text-sm focus:outline-none focus:border-[#0509F9]"
+                  value={loginIdentifier}
+                  onChange={(e) => setLoginIdentifier(e.target.value)}
+                  placeholder="Email address or phone number"
+                  className="w-full h-11 px-3.5 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0509F9] focus:ring-2 focus:ring-[#0509F9]/15 transition-all"
                 />
               </div>
 
               <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label className="block text-xs font-semibold text-slate-700">Password</label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label
+                    htmlFor="login-password"
+                    className="block text-xs font-semibold text-slate-700"
+                  >
+                    Password
+                  </label>
                   <Link
                     to="/auth/forgot-password"
-                    className="text-xs font-medium text-[#0509F9] hover:underline"
+                    className="text-xs font-semibold text-[#0509F9] hover:underline"
                   >
-                    Forgot password?
+                    Forgot Password?
                   </Link>
                 </div>
+                <div className="relative">
+                  <input
+                    id="login-password"
+                    type={showLoginPassword ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    required
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="Enter your password"
+                    className="w-full h-11 pl-3.5 pr-12 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0509F9] focus:ring-2 focus:ring-[#0509F9]/15 transition-all"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowLoginPassword((v) => !v)}
+                    aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-0 top-0 h-11 w-11 flex items-center justify-center text-slate-500 hover:text-slate-800 cursor-pointer"
+                  >
+                    {showLoginPassword ? (
+                      <EyeOff className="w-4 h-4" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <motion.button
+                type="submit"
+                disabled={loginSubmitting}
+                whileTap={{ scale: 0.985 }}
+                transition={SPRING_TACTILE}
+                className="w-full h-12 rounded-full bg-[#0509F9] hover:bg-[#0407d4] disabled:opacity-60 text-white font-semibold text-[15px] flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                {loginSubmitting ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Checking credentials...</span>
+                  </>
+                ) : (
+                  <span>Log In</span>
+                )}
+              </motion.button>
+            </form>
+
+            <div className="mt-5 text-center text-sm text-slate-600">
+              Don&apos;t have an account?{' '}
+              <Link to="/auth/register" className="font-semibold text-[#0509F9] hover:underline">
+                Create New Account
+              </Link>
+            </div>
+
+            {/* Clearly separated Preview Demo Access while Supabase Auth awaits connection */}
+            <div className="mt-8 pt-6 border-t border-slate-100">
+              <div className="flex items-center justify-between mb-3">
+                <p className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
+                  Preview Demo Access
+                </p>
+                <span className="text-[11px] text-slate-400">Select a role to preview</span>
+              </div>
+
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  disabled={Boolean(demoSwitching)}
+                  onClick={() => handleDemoEnter('tenant', '/')}
+                  className="w-full px-4 py-2.5 rounded-xl border border-slate-200 hover:border-[#0509F9] bg-white flex items-center justify-between text-left transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <div>
+                    <p className="text-xs font-semibold text-slate-900">Ordinary Tenant</p>
+                    <p className="text-[11px] text-slate-500">adaeze.chukwu@example.ng</p>
+                  </div>
+                  {demoSwitching === 'tenant' ? (
+                    <Loader2 className="w-4 h-4 text-[#0509F9] animate-spin" />
+                  ) : (
+                    <span className="text-xs font-semibold text-[#0509F9]">Enter</span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={Boolean(demoSwitching)}
+                  onClick={() => handleDemoEnter('approved-partner', '/partner-space', 'Landlord')}
+                  className="w-full px-4 py-2.5 rounded-xl border border-[#0509F9]/25 bg-[#EEF1FF]/50 hover:bg-[#EEF1FF] flex items-center justify-between text-left transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <Building2 className="w-4 h-4 text-[#0509F9] shrink-0" />
+                    <div>
+                      <p className="text-xs font-semibold text-[#0509F9]">Approved Partner</p>
+                      <p className="text-[11px] text-slate-600">chidi.partner@syntonia.ng</p>
+                    </div>
+                  </div>
+                  {demoSwitching === 'approved-partner' ? (
+                    <Loader2 className="w-4 h-4 text-[#0509F9] animate-spin" />
+                  ) : (
+                    <span className="text-xs font-semibold text-[#0509F9]">Enter</span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={Boolean(demoSwitching)}
+                  onClick={() => handleDemoEnter('admin', '/admin')}
+                  className="w-full px-4 py-2.5 rounded-xl border border-slate-200 bg-slate-50/70 hover:border-[#0509F9] flex items-center justify-between text-left transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <ShieldCheck className="w-4 h-4 text-[#0B1238] shrink-0" />
+                    <div>
+                      <p className="text-xs font-semibold text-[#0B1238]">Syntonía Admin</p>
+                      <p className="text-[11px] text-slate-500">operations@syntonia.ng</p>
+                    </div>
+                  </div>
+                  {demoSwitching === 'admin' ? (
+                    <Loader2 className="w-4 h-4 text-[#0509F9] animate-spin" />
+                  ) : (
+                    <span className="text-xs font-semibold text-[#0509F9]">Enter</span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={Boolean(demoSwitching)}
+                  onClick={() => handleDemoEnter('new-onboarding', '/onboarding/username')}
+                  className="w-full px-4 py-2.5 rounded-xl border border-dashed border-slate-300 hover:border-[#0509F9] bg-white flex items-center justify-between text-left transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <div>
+                    <p className="text-xs font-semibold text-slate-800">
+                      Preview 4-Step Onboarding
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      Starts fresh at Step 1 (Username → Avatar → Interests → Community)
+                    </p>
+                  </div>
+                  {demoSwitching === 'new-onboarding' ? (
+                    <Loader2 className="w-4 h-4 text-[#0509F9] animate-spin" />
+                  ) : (
+                    <span className="text-xs font-semibold text-[#0509F9]">Start</span>
+                  )}
+                </button>
+              </div>
+            </div>
+          </motion.div>
+        )}
+
+        {activeMode === 'forgot-password' && (
+          <motion.div
+            key="forgot-password"
+            initial={prefersReduced ? { opacity: 0 } : { opacity: 0, x: 14 }}
+            animate={prefersReduced ? { opacity: 1 } : { opacity: 1, x: 0 }}
+            exit={prefersReduced ? { opacity: 0 } : { opacity: 0, x: -12 }}
+            transition={{ duration: 0.22, ease: EASE_SMOOTH }}
+            className="flex-1 flex flex-col w-full max-w-[440px] mx-auto px-5 sm:px-6 pb-10"
+          >
+            <header className="h-14 flex items-center justify-between pt-2">
+              <button
+                type="button"
+                onClick={() => navigate('/auth/login')}
+                aria-label="Back to Log In"
+                className="w-11 h-11 -ml-2 rounded-full flex items-center justify-center text-slate-700 hover:bg-slate-100 active:scale-95 transition-all cursor-pointer"
+              >
+                <ArrowLeft className="w-5 h-5" />
+              </button>
+              <SyntoniaAppIcon size="sm" />
+              <div className="w-11" aria-hidden="true" />
+            </header>
+
+            <div className="mt-6 mb-6">
+              <div className="w-12 h-12 rounded-2xl bg-[#EEF1FF] flex items-center justify-center text-[#0509F9] mb-4">
+                <Lock className="w-5 h-5" />
+              </div>
+              <h1 className="font-display font-bold text-2xl text-slate-950 tracking-tight">
+                Forgot Password
+              </h1>
+              <p className="mt-1.5 text-sm text-slate-600 leading-relaxed">
+                Enter the email address associated with your Syntonía account to initiate password recovery.
+              </p>
+            </div>
+
+            <form onSubmit={handleForgotSubmit} noValidate className="space-y-4">
+              {resetFeedback && (
+                <FormFeedbackBanner
+                  type={resetFeedback.type}
+                  message={resetFeedback.message}
+                />
+              )}
+
+              <div>
+                <label
+                  htmlFor="reset-email"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
+                  Email address
+                </label>
                 <input
-                  type="password"
+                  id="reset-email"
+                  type="email"
+                  autoComplete="email"
                   required
-                  value={loginPassword}
-                  onChange={(e) => setLoginPassword(e.target.value)}
-                  placeholder="Enter your password"
-                  className="w-full h-10 px-3 rounded-lg border border-slate-200 text-sm focus:outline-none focus:border-[#0509F9]"
+                  value={resetEmail}
+                  onChange={(e) => setResetEmail(e.target.value)}
+                  placeholder="you@example.com"
+                  className="w-full h-11 px-3.5 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0509F9] focus:ring-2 focus:ring-[#0509F9]/15 transition-all"
                 />
               </div>
 
               <motion.button
                 type="submit"
-                whileTap={{ scale: 0.98 }}
+                disabled={resetSubmitting}
+                whileTap={{ scale: 0.985 }}
                 transition={SPRING_TACTILE}
-                className="w-full h-11 rounded-xl bg-[#0509F9] text-white font-semibold text-sm hover:bg-[#0407d4] transition-colors cursor-pointer"
+                className="w-full h-12 rounded-full bg-[#0509F9] hover:bg-[#0407d4] disabled:opacity-60 text-white font-semibold text-[15px] flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >
-                Sign In (Demo Session)
+                {resetSubmitting ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Validating email...</span>
+                  </>
+                ) : (
+                  <span>Send Recovery Link</span>
+                )}
               </motion.button>
-
-              <div className="pt-3 border-t border-slate-100 space-y-2">
-                <p className="text-[11px] font-semibold text-slate-500">
-                  Quick Account Switcher (Testing):
-                </p>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await switchDemoAccount('tenant');
-                      navigate('/');
-                    }}
-                    className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:border-[#0509F9] hover:text-[#0509F9] cursor-pointer text-left"
-                  >
-                    <span className="block">Ordinary Tenant</span>
-                    <span className="text-[11px] font-normal text-slate-500">adaeze.chukwu@example.ng</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await switchDemoAccount('approved-partner', 'Landlord');
-                      navigate('/partner-space');
-                    }}
-                    className="px-3 py-2 rounded-xl border border-[#0509F9]/30 bg-[#EEF1FF]/60 text-xs font-semibold text-[#0509F9] hover:bg-[#EEF1FF] cursor-pointer text-left"
-                  >
-                    <span className="block">Approved Partner</span>
-                    <span className="text-[11px] font-normal text-slate-600">chidi.partner@syntonia.ng</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await switchDemoAccount('admin');
-                      navigate('/admin');
-                    }}
-                    className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-[#0B1238] hover:border-[#0509F9] cursor-pointer text-left"
-                  >
-                    <span className="block">Syntonía Admin</span>
-                    <span className="text-[11px] font-normal text-slate-500">operations@syntonia.ng</span>
-                  </button>
-                </div>
-              </div>
             </form>
-          )}
 
-          {activeMode === 'forgot-password' && (
-            <div className="space-y-4">
-              <div className="w-10 h-10 rounded-xl bg-slate-100 flex items-center justify-center text-[#0509F9]">
-                <Lock className="w-5 h-5" />
-              </div>
-              <h2 className="font-display font-bold text-xl text-slate-900">
-                Reset your password
-              </h2>
-              <p className="text-xs text-slate-600">
-                Enter the email address linked to your Syntonía account. In production, a secure Supabase recovery link will be sent.
-              </p>
-
-              {resetSent ? (
-                <FormFeedbackBanner
-                  type="success"
-                  message={`Demonstration reset requested: Once connected to Supabase Auth, ${resetEmail} will receive a recovery link.`}
-                />
-              ) : (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (resetEmail.trim()) setResetSent(true);
-                  }}
-                  className="space-y-3"
-                >
-                  <input
-                    type="email"
-                    required
-                    value={resetEmail}
-                    onChange={(e) => setResetEmail(e.target.value)}
-                    placeholder="you@example.ng"
-                    className="w-full h-10 px-3 rounded-lg border border-slate-200 text-sm focus:outline-none focus:border-[#0509F9]"
-                  />
-                  <motion.button
-                    type="submit"
-                    whileTap={{ scale: 0.98 }}
-                    transition={SPRING_TACTILE}
-                    className="w-full h-10 rounded-xl bg-[#0509F9] text-white text-sm font-semibold hover:bg-[#0407d4] transition-colors cursor-pointer"
-                  >
-                    Send Recovery Link
-                  </motion.button>
-                </form>
-              )}
+            <div className="mt-6 text-center">
+              <Link
+                to="/auth/login"
+                className="text-sm font-semibold text-[#0509F9] hover:underline"
+              >
+                Return to Log In
+              </Link>
             </div>
-          )}
+          </motion.div>
+        )}
 
-          {activeMode === 'verify-email' && (
-            <div className="space-y-4">
-              <div className="w-11 h-11 rounded-xl bg-[#0509F9]/10 flex items-center justify-center text-[#0509F9]">
+        {activeMode === 'verify-email' && (
+          <motion.div
+            key="verify-email"
+            initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 10 }}
+            animate={prefersReduced ? { opacity: 1 } : { opacity: 1, y: 0 }}
+            exit={prefersReduced ? { opacity: 0 } : { opacity: 0, y: -8 }}
+            transition={{ duration: 0.22, ease: EASE_SMOOTH }}
+            className="flex-1 flex flex-col w-full max-w-[440px] mx-auto px-5 sm:px-6 pb-10"
+          >
+            <header className="h-14 flex items-center justify-between pt-2">
+              <button
+                type="button"
+                onClick={() => navigate('/auth')}
+                aria-label="Back to Welcome"
+                className="w-11 h-11 -ml-2 rounded-full flex items-center justify-center text-slate-700 hover:bg-slate-100 active:scale-95 transition-all cursor-pointer"
+              >
+                <ArrowLeft className="w-5 h-5" />
+              </button>
+              <SyntoniaAppIcon size="sm" />
+              <div className="w-11" aria-hidden="true" />
+            </header>
+
+            <div className="mt-8 space-y-4">
+              <div className="w-12 h-12 rounded-2xl bg-[#EEF1FF] flex items-center justify-center text-[#0509F9]">
                 <Mail className="w-5 h-5" />
               </div>
-              <h2 className="font-display font-bold text-xl text-slate-900">
-                Verify your email address
-              </h2>
+              <h1 className="font-display font-bold text-2xl text-slate-950 tracking-tight">
+                Verify your account
+              </h1>
               <p className="text-sm text-slate-600 leading-relaxed">
-                This interface previews the email verification step required before full account activation. One email address is permanently tied to one account.
+                New accounts verify their email address before full activation. One email address is linked to one Syntonía account.
               </p>
 
-              <FormFeedbackBanner type="success" message={resendMessage} />
+              <FormFeedbackBanner
+                type="info"
+                message="Email and phone verification will complete automatically once Supabase Auth is connected."
+              />
 
-              <div className="flex flex-col sm:flex-row gap-3 pt-2">
-                <motion.button
-                  type="button"
-                  whileTap={{ scale: 0.97 }}
-                  transition={SPRING_TACTILE}
-                  onClick={() =>
-                    setResendMessage('Demo notice: Verification email trigger simulated. Backend email delivery connects via Supabase.')
-                  }
-                  className="flex-1 h-10 rounded-xl border border-slate-200 text-slate-800 text-xs font-semibold hover:border-[#0509F9] transition-colors cursor-pointer"
+              <div className="pt-2 space-y-3">
+                <Link
+                  to="/auth/login"
+                  className="w-full h-12 rounded-full bg-[#0509F9] hover:bg-[#0407d4] text-white font-semibold text-[15px] flex items-center justify-center transition-colors"
                 >
-                  Resend Verification Email
-                </motion.button>
-                <motion.button
-                  type="button"
-                  whileTap={{ scale: 0.97 }}
-                  transition={SPRING_TACTILE}
-                  onClick={() => navigate('/')}
-                  className="flex-1 h-10 rounded-xl bg-[#0509F9] text-white text-xs font-semibold hover:bg-[#0407d4] transition-colors cursor-pointer"
+                  Return to Log In
+                </Link>
+                <Link
+                  to="/auth"
+                  className="w-full h-11 rounded-full border border-slate-200 text-slate-700 font-semibold text-sm flex items-center justify-center hover:border-[#0509F9] transition-colors"
                 >
-                  Continue to Syntonía
-                </motion.button>
+                  Back to Welcome
+                </Link>
               </div>
             </div>
-          )}
-            </motion.div>
-          </AnimatePresence>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Terms of Service & Privacy Policy Modal */}
+      <AnimatedModal
+        isOpen={showTermsModal}
+        onClose={() => setShowTermsModal(false)}
+        ariaLabelledBy="terms-modal-title"
+      >
+        <div className="flex items-center justify-between gap-3">
+          <h2 id="terms-modal-title" className="font-display font-bold text-lg text-slate-950">
+            Terms of Service &amp; Privacy Policy
+          </h2>
+          <button
+            type="button"
+            onClick={() => setShowTermsModal(false)}
+            aria-label="Close Terms modal"
+            className="w-9 h-9 rounded-full flex items-center justify-center text-slate-500 hover:bg-slate-100 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
-      </div>
+
+        <div className="space-y-3 text-xs text-slate-600 leading-relaxed">
+          <p>
+            <strong className="text-slate-900">1. Eligibility &amp; Account Integrity:</strong>{' '}
+            Syntonía accounts are restricted to adults aged 18 years and older. Each email address may hold one individual account.
+          </p>
+          <p>
+            <strong className="text-slate-900">2. Ordinary Accounts vs. Partners:</strong>{' '}
+            Standard sign-up creates a general community and tenant account. Property listing access requires a separate Partner Portal application and administrative approval.
+          </p>
+          <p>
+            <strong className="text-slate-900">3. Rental Safety &amp; Advocacy:</strong>{' '}
+            All official property transactions should go through verified Syntonía channels so Tenant Advocacy coverage can track records properly.
+          </p>
+          <p>
+            <strong className="text-slate-900">4. Privacy Commitment:</strong>{' '}
+            Your personal contact details (email and phone number) are never shared publicly on community timelines or property request feeds.
+          </p>
+        </div>
+
+        <div className="pt-2 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={() => setShowTermsModal(false)}
+            className="px-4 h-10 rounded-full border border-slate-200 text-xs font-semibold text-slate-700 hover:border-slate-300 cursor-pointer"
+          >
+            Close
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setAcceptedTerms(true);
+              setShowTermsModal(false);
+            }}
+            className="px-5 h-10 rounded-full bg-[#0509F9] text-white text-xs font-semibold hover:bg-[#0407d4] cursor-pointer"
+          >
+            Accept &amp; Continue
+          </button>
+        </div>
+      </AnimatedModal>
     </div>
   );
 };

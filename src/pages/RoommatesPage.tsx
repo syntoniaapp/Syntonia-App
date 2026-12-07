@@ -19,8 +19,15 @@ import { formatNaira, NIGERIAN_STATES } from '../utils/format';
 import {
   AnimatedModal,
   EASE_SMOOTH,
+  FormFeedbackBanner,
   SPRING_TACTILE,
 } from '../components/common/MotionPrimitives';
+import {
+  sanitizeNumericInput,
+  validateNumberRule,
+  validateTextRule,
+} from '../utils/validation';
+import { FieldError } from '../components/common/ValidationMessage';
 
 export const RoommatesPage: React.FC = () => {
   const {
@@ -42,13 +49,26 @@ export const RoommatesPage: React.FC = () => {
   const [reportedIds, setReportedIds] = useState<string[]>([]);
   const [showCreateModal, setShowCreateModal] = useState(false);
 
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [fieldErrors, setFieldErrors] = useState<{
+    age?: string;
+    preferredLocation?: string;
+    occupationOrSchool?: string;
+    budget?: string;
+    bio?: string;
+    expectations?: string;
+  }>({});
+
   const [formState, setFormState] = useState({
+    age: '24',
+    gender: 'Female' as 'Female' | 'Male',
     preferredLocation: 'Yaba / Surulere',
     state: user.state || 'Lagos',
     preferredAccommodationType: '2-Bedroom Flat',
     hasAccommodation: false,
-    budgetMinNaira: 600000,
-    budgetMaxNaira: 1000000,
+    budgetMinNaira: '600000',
+    budgetMaxNaira: '1000000',
     sharingCount: 1,
     preferredAgeRange: '21–28',
     genderPreference: 'Any Gender' as RoommateProfile['genderPreference'],
@@ -61,6 +81,16 @@ export const RoommatesPage: React.FC = () => {
     bio: '',
     expectations: '',
   });
+
+  const clearFieldError = (key: keyof typeof fieldErrors) => {
+    setFieldErrors((prev) => {
+      if (!prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    if (createError) setCreateError(null);
+  };
 
   const filteredRoommates = useMemo(() => {
     const q = locationQuery.trim().toLowerCase();
@@ -91,34 +121,112 @@ export const RoommatesPage: React.FC = () => {
     navigate('/messages');
   };
 
-  const handleCreateSubmit = (e: React.FormEvent) => {
+  const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formState.occupationOrSchool.trim() || !formState.bio.trim()) return;
-    addRoommateProfile({
-      name: user.fullName,
-      handle: `@${user.username}`,
-      age: 24,
-      gender: 'Female',
-      status: formState.status,
-      occupationOrSchool: formState.occupationOrSchool.trim(),
-      state: formState.state,
-      preferredLocation: formState.preferredLocation.trim(),
-      preferredAccommodationType: formState.preferredAccommodationType,
-      hasAccommodation: formState.hasAccommodation,
-      budgetMinNaira: Number(formState.budgetMinNaira),
-      budgetMaxNaira: Number(formState.budgetMaxNaira),
-      sharingCount: Number(formState.sharingCount),
-      preferredAgeRange: formState.preferredAgeRange,
-      genderPreference: formState.genderPreference,
-      cleanliness: formState.cleanliness,
-      smoking: formState.smoking,
-      sleepingHabits: formState.sleepingHabits,
-      schedule: formState.schedule,
-      lifestyleTags: [formState.smoking, formState.cleanliness, formState.sleepingHabits],
-      bio: formState.bio.trim(),
-      expectations: formState.expectations.trim() || 'Clean shared spaces and transparent bill splitting.',
+    setCreateError(null);
+
+    const nextErrors: typeof fieldErrors = {};
+
+    const ageCheck = validateNumberRule('roommateAge', formState.age);
+    if (!ageCheck.valid) {
+      nextErrors.age = ageCheck.error;
+    }
+
+    const locCheck = validateTextRule('locationText', formState.preferredLocation);
+    if (!locCheck.valid) {
+      nextErrors.preferredLocation = 'Enter your preferred area or neighbourhood.';
+    }
+
+    const occCheck = validateTextRule('locationText', formState.occupationOrSchool);
+    if (!occCheck.valid) {
+      nextErrors.occupationOrSchool = 'Enter your occupation or school.';
+    }
+
+    const minCheck = validateNumberRule('budget', formState.budgetMinNaira, {
+      customLabel: 'Minimum budget',
     });
-    setShowCreateModal(false);
+    const maxCheck = validateNumberRule('budget', formState.budgetMaxNaira, {
+      customLabel: 'Maximum budget',
+    });
+    if (!minCheck.valid) {
+      nextErrors.budget = minCheck.error;
+    } else if (!maxCheck.valid) {
+      nextErrors.budget = maxCheck.error;
+    } else if ((minCheck.value ?? 0) > (maxCheck.value ?? 0)) {
+      nextErrors.budget = 'Minimum budget cannot exceed maximum budget.';
+    }
+
+    const bioCheck = validateTextRule('roommateDescription', formState.bio);
+    if (!bioCheck.valid) {
+      nextErrors.bio = bioCheck.error;
+    }
+
+    const expCheck = validateTextRule('roommateExpectations', formState.expectations);
+    if (!expCheck.valid) {
+      nextErrors.expectations = expCheck.error;
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setFieldErrors(nextErrors);
+      return;
+    }
+
+    setFieldErrors({});
+    const ageNum = ageCheck.value ?? 24;
+    const minNum = minCheck.value ?? 0;
+    const maxNum = maxCheck.value ?? 0;
+
+    setSubmitting(true);
+    try {
+      const res = await fetch('/api/roommates', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          age: ageNum,
+          budgetMinNaira: minNum,
+          budgetMaxNaira: maxNum,
+          sharingCount: Number(formState.sharingCount),
+          bio: bioCheck.cleanedText || formState.bio.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setCreateError(data?.error || 'Could not publish roommate profile. Check your entries.');
+        return;
+      }
+
+      addRoommateProfile({
+        name: user.fullName,
+        handle: `@${user.username}`,
+        age: ageNum,
+        gender: formState.gender,
+        status: formState.status,
+        occupationOrSchool: occCheck.cleanedText || formState.occupationOrSchool.trim(),
+        state: formState.state,
+        preferredLocation: locCheck.cleanedText || formState.preferredLocation.trim(),
+        preferredAccommodationType: formState.preferredAccommodationType,
+        hasAccommodation: formState.hasAccommodation,
+        budgetMinNaira: minNum,
+        budgetMaxNaira: maxNum,
+        sharingCount: Number(formState.sharingCount),
+        preferredAgeRange: formState.preferredAgeRange,
+        genderPreference: formState.genderPreference,
+        cleanliness: formState.cleanliness,
+        smoking: formState.smoking,
+        sleepingHabits: formState.sleepingHabits,
+        schedule: formState.schedule,
+        lifestyleTags: [formState.smoking, formState.cleanliness, formState.sleepingHabits],
+        bio: bioCheck.cleanedText || formState.bio.trim(),
+        expectations:
+          expCheck.cleanedText || 'Clean shared spaces and transparent bill splitting.',
+      });
+      setShowCreateModal(false);
+    } catch {
+      setCreateError('Network error while publishing roommate profile. Please try again.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -266,10 +374,10 @@ export const RoommatesPage: React.FC = () => {
             Max Annual Share (₦)
           </label>
           <input
-            type="number"
-            min={0}
+            type="text"
+            inputMode="numeric"
             value={maxBudget}
-            onChange={(e) => setMaxBudget(e.target.value)}
+            onChange={(e) => setMaxBudget(sanitizeNumericInput(e.target.value))}
             placeholder="e.g. 1200000"
             className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm tabular-nums focus:outline-none focus:border-[#0509F9]"
           />
@@ -486,7 +594,7 @@ export const RoommatesPage: React.FC = () => {
         maxWidthClass="max-w-xl"
         panelClassName="p-6 max-h-[90vh] overflow-y-auto"
       >
-        <form onSubmit={handleCreateSubmit} className="space-y-4">
+        <form onSubmit={handleCreateSubmit} noValidate className="space-y-4">
           <div className="flex items-center justify-between">
             <h2 id="roommate-create-title" className="font-display font-bold text-lg text-slate-900">
               Create Roommate Search Profile
@@ -500,7 +608,38 @@ export const RoommatesPage: React.FC = () => {
             </button>
           </div>
 
+          <FormFeedbackBanner type="error" message={createError} />
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Your Age *</label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={formState.age}
+                  onChange={(e) => {
+                    setFormState({ ...formState, age: sanitizeNumericInput(e.target.value) });
+                    clearFieldError('age');
+                  }}
+                  className={`w-full h-9 px-3 rounded-lg border ${
+                    fieldErrors.age ? 'border-rose-400' : 'border-slate-200'
+                  }`}
+                />
+                <FieldError message={fieldErrors.age} />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Gender</label>
+                <select
+                  value={formState.gender}
+                  onChange={(e) =>
+                    setFormState({ ...formState, gender: e.target.value as 'Female' | 'Male' })
+                  }
+                  className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white"
+                >
+                  <option value="Female">Female</option>
+                  <option value="Male">Male</option>
+                </select>
+              </div>
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">State</label>
                 <select
@@ -517,11 +656,16 @@ export const RoommatesPage: React.FC = () => {
                 <label className="block font-semibold text-slate-700 mb-1">Preferred Area *</label>
                 <input
                   type="text"
-                  required
                   value={formState.preferredLocation}
-                  onChange={(e) => setFormState({ ...formState, preferredLocation: e.target.value })}
-                  className="w-full h-9 px-3 rounded-lg border border-slate-200"
+                  onChange={(e) => {
+                    setFormState({ ...formState, preferredLocation: e.target.value });
+                    clearFieldError('preferredLocation');
+                  }}
+                  className={`w-full h-9 px-3 rounded-lg border ${
+                    fieldErrors.preferredLocation ? 'border-rose-400' : 'border-slate-200'
+                  }`}
                 />
+                <FieldError message={fieldErrors.preferredLocation} />
               </div>
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">Status</label>
@@ -540,34 +684,56 @@ export const RoommatesPage: React.FC = () => {
                 <label className="block font-semibold text-slate-700 mb-1">Occupation / School *</label>
                 <input
                   type="text"
-                  required
                   value={formState.occupationOrSchool}
-                  onChange={(e) => setFormState({ ...formState, occupationOrSchool: e.target.value })}
+                  onChange={(e) => {
+                    setFormState({ ...formState, occupationOrSchool: e.target.value });
+                    clearFieldError('occupationOrSchool');
+                  }}
                   placeholder="e.g. UNILAG 300L or Data Analyst"
-                  className="w-full h-9 px-3 rounded-lg border border-slate-200"
+                  className={`w-full h-9 px-3 rounded-lg border ${
+                    fieldErrors.occupationOrSchool ? 'border-rose-400' : 'border-slate-200'
+                  }`}
                 />
+                <FieldError message={fieldErrors.occupationOrSchool} />
               </div>
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">Min Budget (₦/yr)</label>
                 <input
-                  type="number"
-                  required
+                  type="text"
+                  inputMode="numeric"
                   value={formState.budgetMinNaira}
-                  onChange={(e) => setFormState({ ...formState, budgetMinNaira: Number(e.target.value) })}
-                  className="w-full h-9 px-3 rounded-lg border border-slate-200"
+                  onChange={(e) => {
+                    setFormState({
+                      ...formState,
+                      budgetMinNaira: sanitizeNumericInput(e.target.value),
+                    });
+                    clearFieldError('budget');
+                  }}
+                  className={`w-full h-9 px-3 rounded-lg border tabular-nums ${
+                    fieldErrors.budget ? 'border-rose-400' : 'border-slate-200'
+                  }`}
                 />
               </div>
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">Max Budget (₦/yr)</label>
                 <input
-                  type="number"
-                  required
+                  type="text"
+                  inputMode="numeric"
                   value={formState.budgetMaxNaira}
-                  onChange={(e) => setFormState({ ...formState, budgetMaxNaira: Number(e.target.value) })}
-                  className="w-full h-9 px-3 rounded-lg border border-slate-200"
+                  onChange={(e) => {
+                    setFormState({
+                      ...formState,
+                      budgetMaxNaira: sanitizeNumericInput(e.target.value),
+                    });
+                    clearFieldError('budget');
+                  }}
+                  className={`w-full h-9 px-3 rounded-lg border tabular-nums ${
+                    fieldErrors.budget ? 'border-rose-400' : 'border-slate-200'
+                  }`}
                 />
               </div>
             </div>
+            <FieldError message={fieldErrors.budget} />
 
             <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
               <input
@@ -583,22 +749,33 @@ export const RoommatesPage: React.FC = () => {
                 <label className="block font-semibold text-slate-700 mb-1">Personal Description *</label>
                 <textarea
                   rows={2}
-                  required
                   value={formState.bio}
-                  onChange={(e) => setFormState({ ...formState, bio: e.target.value })}
+                  onChange={(e) => {
+                    setFormState({ ...formState, bio: e.target.value });
+                    clearFieldError('bio');
+                  }}
                   placeholder="Briefly describe your lifestyle, work/study rhythm, and location target..."
-                  className="w-full p-2.5 rounded-lg border border-slate-200"
+                  className={`w-full p-2.5 rounded-lg border ${
+                    fieldErrors.bio ? 'border-rose-400' : 'border-slate-200'
+                  }`}
                 />
+                <FieldError message={fieldErrors.bio} />
               </div>
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">Expectations</label>
                 <input
                   type="text"
                   value={formState.expectations}
-                  onChange={(e) => setFormState({ ...formState, expectations: e.target.value })}
+                  onChange={(e) => {
+                    setFormState({ ...formState, expectations: e.target.value });
+                    clearFieldError('expectations');
+                  }}
                   placeholder="Cleanliness, quiet hours, shared expenses..."
-                  className="w-full h-9 px-3 rounded-lg border border-slate-200"
+                  className={`w-full h-9 px-3 rounded-lg border ${
+                    fieldErrors.expectations ? 'border-rose-400' : 'border-slate-200'
+                  }`}
                 />
+                <FieldError message={fieldErrors.expectations} />
               </div>
             </div>
 
@@ -612,9 +789,10 @@ export const RoommatesPage: React.FC = () => {
               </button>
               <button
                 type="submit"
-                className="px-5 py-2 rounded-full bg-[#0509F9] text-white text-xs font-semibold active:scale-95 transition-transform cursor-pointer"
+                disabled={submitting}
+                className="px-5 py-2 rounded-full bg-[#0509F9] text-white text-xs font-semibold disabled:opacity-60 active:scale-95 transition-transform cursor-pointer"
               >
-                Publish Roommate Profile
+                {submitting ? 'Publishing...' : 'Publish Roommate Profile'}
               </button>
             </div>
           </form>

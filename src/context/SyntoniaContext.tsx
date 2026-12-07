@@ -48,6 +48,9 @@ interface NewPostInput {
   mediaImages?: string[];
   mediaVideoUrl?: string;
   mediaVideoName?: string;
+  mediaVideoThumbnail?: string;
+  mediaVideoDurationSec?: number;
+  videoDuration?: string;
   hasVideoPlaceholder?: boolean;
 }
 
@@ -72,6 +75,7 @@ interface NewPartnerApplication {
   propertiesManaged: string;
   idType: string;
   idNumber: string;
+  directRelationshipExplanation?: string;
 }
 
 export interface NewPropertyRequestInput {
@@ -101,16 +105,20 @@ export interface HomeFeedRefreshResult {
 interface SyntoniaContextValue {
   user: UserProfileData;
   accountType: AccountType;
+  isAuthInitialized: boolean;
   isDemoAuthenticated: boolean;
-  loginDemo: (email: string) => Promise<void>;
+  loginDemo: (email: string) => Promise<{ ok: boolean; error?: string }>;
   registerDemo: (payload: {
     fullName: string;
     username: string;
     email: string;
+    dob: string;
     state: string;
     promoCode: string;
-  }) => Promise<void>;
-  logoutDemo: () => void;
+    acceptedTerms: boolean;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  logoutDemo: () => Promise<void>;
+  syncAuthUser: (nextUser: UserProfileData) => Promise<void>;
   updateProfile: (patch: Partial<UserProfileData>) => Promise<void>;
 
   properties: PropertyListing[];
@@ -127,10 +135,20 @@ interface SyntoniaContextValue {
   scheduledPosts: ScheduledPost[];
   suggestedAccounts: SuggestedAccount[];
   followedHandles: string[];
+  fetchPostById: (postId: string) => Promise<SocialPost | null>;
   toggleLikePost: (postId: string) => void;
   toggleRepostPost: (postId: string) => void;
   toggleBookmarkPost: (postId: string) => void;
-  addCommentToPost: (postId: string, content: string) => void;
+  sharePost: (postId: string) => Promise<void>;
+  addCommentToPost: (postId: string, content: string, mediaImage?: string) => Promise<void>;
+  toggleLikeComment: (postId: string, commentId: string) => Promise<void>;
+  addReplyToComment: (
+    postId: string,
+    commentId: string,
+    content: string,
+    mediaImage?: string
+  ) => Promise<void>;
+  toggleLikeReply: (postId: string, commentId: string, replyId: string) => Promise<void>;
   createPost: (input: NewPostInput) => SocialPost;
   schedulePost: (input: NewPostInput & { scheduledFor: string }) => ScheduledPost;
   publishScheduledNow: (scheduledId: string) => void;
@@ -172,7 +190,7 @@ interface SyntoniaContextValue {
   submitPartnerApplication: (app: NewPartnerApplication) => Promise<void>;
   setDemoPartnerStatus: (status: PartnerVerificationStatus, role?: PartnerRole) => Promise<void>;
   switchDemoAccount: (
-    mode: 'tenant' | 'approved-partner' | 'pending-partner' | 'admin',
+    mode: 'tenant' | 'approved-partner' | 'pending-partner' | 'admin' | 'new-onboarding',
     role?: PartnerRole
   ) => Promise<void>;
   refreshPartnerSpaceListings: () => Promise<void>;
@@ -206,7 +224,8 @@ function normalizeHandleKey(handleOrUsername: string): string {
 export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<UserProfileData>(INITIAL_DEMO_USER);
   const [accountType, setAccountType] = useState<AccountType>('tenant');
-  const [isDemoAuthenticated, setIsDemoAuthenticated] = useState<boolean>(true);
+  const [isAuthInitialized, setIsAuthInitialized] = useState<boolean>(false);
+  const [isDemoAuthenticated, setIsDemoAuthenticated] = useState<boolean>(false);
 
   const [properties, setProperties] = useState<PropertyListing[]>(DEMO_PROPERTIES);
   const [savedPropertyIds, setSavedPropertyIds] = useState<string[]>(['prop-lekki-2bed']);
@@ -393,13 +412,20 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, []);
 
   const applyServerUser = useCallback(
-    (serverUser: UserProfileData & { partnerStatus?: PartnerVerificationStatus; partnerRole?: PartnerRole | null; accountType?: AccountType }) => {
+    (
+      serverUser: UserProfileData & {
+        partnerStatus?: PartnerVerificationStatus;
+        partnerRole?: PartnerRole | null;
+        accountType?: AccountType;
+      }
+    ) => {
       setUser({
         id: serverUser.id,
         fullName: serverUser.fullName,
         username: serverUser.username,
         email: serverUser.email,
         phone: serverUser.phone || '',
+        avatarUrl: serverUser.avatarUrl,
         bio: serverUser.bio || INITIAL_DEMO_USER.bio,
         state: serverUser.state || 'Lagos',
         city: serverUser.city || 'Yaba',
@@ -412,6 +438,10 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         promoCodeUsed: serverUser.promoCodeUsed || 'NONE',
         accountType: serverUser.accountType || 'tenant',
         isOfficial: serverUser.isOfficial,
+        interests: Array.isArray(serverUser.interests) ? serverUser.interests : [],
+        onboardingCompleted: serverUser.onboardingCompleted !== false,
+        onboardingStep: serverUser.onboardingStep || 'completed',
+        authProvider: serverUser.authProvider || 'email',
       });
       setAccountType(serverUser.accountType || 'tenant');
       setPartnerStatus(serverUser.partnerStatus || 'Not Applied');
@@ -421,16 +451,51 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     []
   );
 
+  const syncAuthUser = useCallback(
+    async (
+      nextUser: UserProfileData & {
+        partnerStatus?: PartnerVerificationStatus;
+        partnerRole?: PartnerRole | null;
+      }
+    ) => {
+      applyServerUser(nextUser);
+      if (nextUser.partnerStatus === 'Approved') {
+        await refreshPartnerSpaceListings();
+      } else {
+        setPartnerManagedListings([]);
+        setPartnerListingsError(null);
+      }
+      await Promise.all([
+        refreshHomeFeed().catch(() => {}),
+        refreshFollowHandles(),
+        refreshNotifications(),
+        fetchMyPropertyRequests(),
+      ]);
+    },
+    [
+      applyServerUser,
+      fetchMyPropertyRequests,
+      refreshFollowHandles,
+      refreshHomeFeed,
+      refreshNotifications,
+      refreshPartnerSpaceListings,
+    ]
+  );
+
   useEffect(() => {
     let active = true;
     const fallbackTimer = window.setTimeout(() => {
-      if (active) setIsInitialFeedLoading(false);
-    }, 650);
+      if (active) {
+        setIsInitialFeedLoading(false);
+        setIsAuthInitialized(true);
+      }
+    }, 1500);
 
     fetch('/api/auth/me', { credentials: 'include' })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (data?.authenticated === false || !data?.user) {
+        if (!active) return;
+        if (!data || data.authenticated !== true || !data.user) {
           setIsDemoAuthenticated(false);
           return;
         }
@@ -444,10 +509,13 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return refreshHomeFeed().catch(() => {});
       })
       .catch(() => {
-        // Keep initial client demo state if backend is unreachable
+        if (active) setIsDemoAuthenticated(false);
       })
       .finally(() => {
-        if (active) setIsInitialFeedLoading(false);
+        if (active) {
+          setIsInitialFeedLoading(false);
+          setIsAuthInitialized(true);
+        }
       });
 
     return () => {
@@ -463,7 +531,7 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     refreshPartnerSpaceListings,
   ]);
 
-  const loginDemo = async (email: string) => {
+  const loginDemo = async (email: string): Promise<{ ok: boolean; error?: string }> => {
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
@@ -471,38 +539,46 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         credentials: 'include',
         body: JSON.stringify({ email }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.user) {
-          applyServerUser(data.user);
-          if (data.user.partnerStatus === 'Approved') {
-            await refreshPartnerSpaceListings();
-          } else {
-            setPartnerManagedListings([]);
-          }
-          await Promise.all([
-            refreshHomeFeed().catch(() => {}),
-            refreshFollowHandles(),
-            refreshNotifications(),
-            fetchMyPropertyRequests(),
-          ]);
-          return;
-        }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          ok: false,
+          error: data?.error || 'Unable to sign in with that email address.',
+        };
       }
+      if (data?.user) {
+        applyServerUser(data.user);
+        if (data.user.partnerStatus === 'Approved') {
+          await refreshPartnerSpaceListings();
+        } else {
+          setPartnerManagedListings([]);
+        }
+        await Promise.all([
+          refreshHomeFeed().catch(() => {}),
+          refreshFollowHandles(),
+          refreshNotifications(),
+          fetchMyPropertyRequests(),
+        ]);
+        return { ok: true };
+      }
+      return { ok: false, error: 'Invalid response from authentication server.' };
     } catch {
-      // Fallback
+      return {
+        ok: false,
+        error: 'Unable to reach Syntonía authentication service. Please try again.',
+      };
     }
-    setUser((prev) => ({ ...prev, email }));
-    setIsDemoAuthenticated(true);
   };
 
   const registerDemo = async (payload: {
     fullName: string;
     username: string;
     email: string;
+    dob: string;
     state: string;
     promoCode: string;
-  }) => {
+    acceptedTerms: boolean;
+  }): Promise<{ ok: boolean; error?: string }> => {
     try {
       const res = await fetch('/api/auth/register', {
         method: 'POST',
@@ -510,65 +586,65 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         credentials: 'include',
         body: JSON.stringify(payload),
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.user) {
-          applyServerUser(data.user);
-          setPartnerManagedListings([]);
-          await Promise.all([
-            refreshFollowHandles(),
-            refreshNotifications(),
-            fetchMyPropertyRequests(),
-          ]);
-          return;
-        }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          ok: false,
+          error: data?.error || 'Unable to create account. Please review your details.',
+        };
       }
+      if (data?.user) {
+        applyServerUser(data.user);
+        setPartnerManagedListings([]);
+        await Promise.all([
+          refreshHomeFeed().catch(() => {}),
+          refreshFollowHandles(),
+          refreshNotifications(),
+          fetchMyPropertyRequests(),
+        ]);
+        return { ok: true };
+      }
+      return { ok: false, error: 'Invalid response from registration server.' };
     } catch {
-      // Fallback
+      return {
+        ok: false,
+        error: 'Unable to reach Syntonía registration service. Please try again.',
+      };
     }
-
-    setUser((prev) => ({
-      ...prev,
-      fullName: payload.fullName,
-      username: payload.username.replace(/^@/, ''),
-      email: payload.email,
-      state: payload.state,
-      promoCodeUsed: payload.promoCode.trim().toUpperCase() || 'NONE',
-      joinedDate: 'December 2026',
-    }));
-    setAccountType('tenant');
-    setPartnerStatus('Not Applied');
-    setPartnerRole(null);
-    setPartnerManagedListings([]);
-    setIsDemoAuthenticated(true);
   };
 
-  const logoutDemo = () => {
-    fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+  const logoutDemo = async () => {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+    } catch {
+      // Clear local session state even if network fails
+    }
+    setUser(INITIAL_DEMO_USER);
     setIsDemoAuthenticated(false);
     setAccountType('tenant');
     setPartnerStatus('Not Applied');
     setPartnerRole(null);
+    setFollowedHandles([]);
     setPartnerManagedListings([]);
     setMyPropertyRequests([]);
     setNotifications([]);
   };
 
   const updateProfile = async (patch: Partial<UserProfileData>) => {
-    setUser((prev) => ({ ...prev, ...patch }));
-    try {
-      const res = await fetch('/api/auth/profile', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify(patch),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.user) applyServerUser(data.user);
-      }
-    } catch {
-      // Keep local update
+    const res = await fetch('/api/auth/profile', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify(patch),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error || 'Unable to update profile settings.');
+    }
+    if (data?.user) {
+      applyServerUser(data.user);
+    } else {
+      setUser((prev) => ({ ...prev, ...patch }));
     }
   };
 
@@ -591,6 +667,36 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return newListing;
   };
 
+  const mergeServerPost = useCallback((serverPost: SocialPost) => {
+    setPosts((prev) => {
+      const exists = prev.some((p) => p.id === serverPost.id);
+      if (exists) {
+        return prev.map((p) => (p.id === serverPost.id ? serverPost : p));
+      }
+      return [serverPost, ...prev];
+    });
+  }, []);
+
+  const fetchPostById = useCallback(
+    async (postId: string): Promise<SocialPost | null> => {
+      try {
+        const res = await fetch(`/api/posts/${encodeURIComponent(postId)}`, {
+          credentials: 'include',
+        });
+        if (!res.ok) return null;
+        const data = await res.json();
+        if (data?.post) {
+          mergeServerPost(data.post);
+          return data.post as SocialPost;
+        }
+        return null;
+      } catch {
+        return postsRef.current.find((p) => p.id === postId) || null;
+      }
+    },
+    [mergeServerPost]
+  );
+
   const toggleLikePost = (postId: string) => {
     setPosts((prev) =>
       prev.map((post) =>
@@ -606,7 +712,12 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     fetch(`/api/posts/${encodeURIComponent(postId)}/like`, {
       method: 'POST',
       credentials: 'include',
-    }).catch(() => {});
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.post) mergeServerPost(data.post);
+      })
+      .catch(() => {});
   };
 
   const toggleRepostPost = (postId: string) => {
@@ -624,7 +735,12 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     fetch(`/api/posts/${encodeURIComponent(postId)}/repost`, {
       method: 'POST',
       credentials: 'include',
-    }).catch(() => {});
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.post) mergeServerPost(data.post);
+      })
+      .catch(() => {});
   };
 
   const toggleBookmarkPost = (postId: string) => {
@@ -636,12 +752,41 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     fetch(`/api/posts/${encodeURIComponent(postId)}/bookmark`, {
       method: 'POST',
       credentials: 'include',
-    }).catch(() => {});
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.post) mergeServerPost(data.post);
+      })
+      .catch(() => {});
   };
 
-  const addCommentToPost = (postId: string, content: string) => {
+  const sharePost = async (postId: string): Promise<void> => {
+    setPosts((prev) =>
+      prev.map((post) =>
+        post.id === postId ? { ...post, shares: post.shares + 1 } : post
+      )
+    );
+    try {
+      const res = await fetch(`/api/posts/${encodeURIComponent(postId)}/share`, {
+        method: 'POST',
+        credentials: 'include',
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.post) mergeServerPost(data.post);
+      }
+    } catch {
+      // Keep optimistic share count
+    }
+  };
+
+  const addCommentToPost = async (
+    postId: string,
+    content: string,
+    mediaImage?: string
+  ): Promise<void> => {
     const trimmed = content.trim();
-    if (!trimmed) return;
+    if (!trimmed && !mediaImage) return;
     const initials = user.fullName
       .split(' ')
       .map((p) => p[0])
@@ -649,6 +794,7 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       .slice(0, 2)
       .toUpperCase();
 
+    const tempCommentId = `c-${Date.now()}`;
     setPosts((prev) =>
       prev.map((post) =>
         post.id === postId
@@ -657,24 +803,208 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               comments: [
                 ...post.comments,
                 {
-                  id: `c-${Date.now()}`,
+                  id: tempCommentId,
                   authorName: user.fullName,
                   authorHandle: `@${user.username}`,
                   authorInitials: initials || 'SY',
+                  isOfficial: user.isOfficial,
                   content: trimmed,
+                  mediaImage,
                   createdAt: 'Just now',
+                  likes: 0,
+                  isLiked: false,
+                  replies: [],
                 },
               ],
             }
           : post
       )
     );
-    fetch(`/api/posts/${encodeURIComponent(postId)}/comment`, {
+
+    const res = await fetch(`/api/posts/${encodeURIComponent(postId)}/comment`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'include',
-      body: JSON.stringify({ content: trimmed }),
-    }).catch(() => {});
+      body: JSON.stringify({ content: trimmed, mediaImage }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setPosts((prev) =>
+        prev.map((post) =>
+          post.id === postId
+            ? { ...post, comments: post.comments.filter((c) => c.id !== tempCommentId) }
+            : post
+        )
+      );
+      throw new Error(data.error || 'Unable to post comment.');
+    }
+    if (data?.post) {
+      mergeServerPost(data.post);
+    }
+  };
+
+  const toggleLikeComment = async (postId: string, commentId: string): Promise<void> => {
+    setPosts((prev) =>
+      prev.map((post) =>
+        post.id === postId
+          ? {
+              ...post,
+              comments: post.comments.map((c) => {
+                if (c.id !== commentId) return c;
+                const currentLikes = c.likes ?? 0;
+                const nextLiked = !c.isLiked;
+                return {
+                  ...c,
+                  isLiked: nextLiked,
+                  likes: nextLiked ? currentLikes + 1 : Math.max(0, currentLikes - 1),
+                };
+              }),
+            }
+          : post
+      )
+    );
+    try {
+      const res = await fetch(
+        `/api/posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}/like`,
+        {
+          method: 'POST',
+          credentials: 'include',
+        }
+      );
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.post) mergeServerPost(data.post);
+      }
+    } catch {
+      // Keep optimistic update
+    }
+  };
+
+  const addReplyToComment = async (
+    postId: string,
+    commentId: string,
+    content: string,
+    mediaImage?: string
+  ): Promise<void> => {
+    const trimmed = content.trim();
+    if (!trimmed && !mediaImage) return;
+    const initials = user.fullName
+      .split(' ')
+      .map((p) => p[0])
+      .join('')
+      .slice(0, 2)
+      .toUpperCase();
+
+    const tempReplyId = `r-${Date.now()}`;
+    setPosts((prev) =>
+      prev.map((post) =>
+        post.id === postId
+          ? {
+              ...post,
+              comments: post.comments.map((c) =>
+                c.id === commentId
+                  ? {
+                      ...c,
+                      replies: [
+                        ...(c.replies || []),
+                        {
+                          id: tempReplyId,
+                          authorName: user.fullName,
+                          authorHandle: `@${user.username}`,
+                          authorInitials: initials || 'SY',
+                          isOfficial: user.isOfficial,
+                          content: trimmed,
+                          mediaImage,
+                          createdAt: 'Just now',
+                          likes: 0,
+                          isLiked: false,
+                        },
+                      ],
+                    }
+                  : c
+              ),
+            }
+          : post
+      )
+    );
+
+    const res = await fetch(
+      `/api/posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}/reply`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ content: trimmed, mediaImage }),
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setPosts((prev) =>
+        prev.map((post) =>
+          post.id === postId
+            ? {
+                ...post,
+                comments: post.comments.map((c) =>
+                  c.id === commentId
+                    ? { ...c, replies: (c.replies || []).filter((r) => r.id !== tempReplyId) }
+                    : c
+                ),
+              }
+            : post
+        )
+      );
+      throw new Error(data.error || 'Unable to post reply.');
+    }
+    if (data?.post) {
+      mergeServerPost(data.post);
+    }
+  };
+
+  const toggleLikeReply = async (
+    postId: string,
+    commentId: string,
+    replyId: string
+  ): Promise<void> => {
+    setPosts((prev) =>
+      prev.map((post) =>
+        post.id === postId
+          ? {
+              ...post,
+              comments: post.comments.map((c) =>
+                c.id === commentId
+                  ? {
+                      ...c,
+                      replies: (c.replies || []).map((r) => {
+                        if (r.id !== replyId) return r;
+                        const nextLiked = !r.isLiked;
+                        return {
+                          ...r,
+                          isLiked: nextLiked,
+                          likes: nextLiked ? r.likes + 1 : Math.max(0, r.likes - 1),
+                        };
+                      }),
+                    }
+                  : c
+              ),
+            }
+          : post
+      )
+    );
+    try {
+      const res = await fetch(
+        `/api/posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}/replies/${encodeURIComponent(replyId)}/like`,
+        {
+          method: 'POST',
+          credentials: 'include',
+        }
+      );
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.post) mergeServerPost(data.post);
+      }
+    } catch {
+      // Keep optimistic state
+    }
   };
 
   const createPost = useCallback(
@@ -704,8 +1034,10 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         mediaImages: input.mediaImages,
         mediaVideoUrl: input.mediaVideoUrl,
         mediaVideoName: input.mediaVideoName,
+        mediaVideoThumbnail: input.mediaVideoThumbnail,
+        mediaVideoDurationSec: input.mediaVideoDurationSec,
         hasVideoPlaceholder: input.hasVideoPlaceholder,
-        videoDuration: input.hasVideoPlaceholder ? '01:30' : undefined,
+        videoDuration: input.videoDuration || (input.hasVideoPlaceholder ? '01:30' : undefined),
         createdAt: 'Just now',
         likes: 0,
         reposts: 0,
@@ -720,8 +1052,12 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         credentials: 'include',
         body: JSON.stringify(input),
       })
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data) => {
+        .then(async (res) => {
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            setPosts((prev) => prev.filter((p) => p.id !== tempId));
+            return;
+          }
           if (data?.post) {
             setPosts((prev) => prev.map((p) => (p.id === tempId ? data.post : p)));
           }
@@ -743,6 +1079,7 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       mediaImages: input.mediaImages,
       mediaVideoUrl: input.mediaVideoUrl,
       mediaVideoName: input.mediaVideoName,
+      mediaVideoThumbnail: input.mediaVideoThumbnail,
       scheduledFor: input.scheduledFor,
     };
     setScheduledPosts((prev) =>
@@ -950,22 +1287,22 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const submitPartnerApplication = async (app: NewPartnerApplication) => {
+    const res = await fetch('/api/partner/apply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify(app),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error || 'Unable to submit partner application.');
+    }
     setPartnerRole(app.role);
     setPartnerStatus('Pending Review');
-    try {
-      await fetch('/api/partner/apply', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify(app),
-      });
-    } catch {
-      // Demo fallback
-    }
   };
 
   const switchDemoAccount = async (
-    mode: 'tenant' | 'approved-partner' | 'pending-partner' | 'admin',
+    mode: 'tenant' | 'approved-partner' | 'pending-partner' | 'admin' | 'new-onboarding',
     role?: PartnerRole
   ) => {
     try {
@@ -1009,6 +1346,18 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setAccountType('tenant');
       setPartnerStatus('Pending Review');
       setPartnerRole(role || 'Landlord');
+    } else if (mode === 'new-onboarding') {
+      setAccountType('tenant');
+      setPartnerStatus('Not Applied');
+      setPartnerRole(null);
+      setUser((prev) => ({
+        ...prev,
+        username: '',
+        avatarUrl: undefined,
+        interests: [],
+        onboardingCompleted: false,
+        onboardingStep: 'username',
+      }));
     } else {
       setAccountType('tenant');
       setPartnerStatus('Not Applied');
@@ -1149,10 +1498,12 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       value={{
         user,
         accountType,
+        isAuthInitialized,
         isDemoAuthenticated,
         loginDemo,
         registerDemo,
         logoutDemo,
+        syncAuthUser,
         updateProfile,
         properties,
         savedPropertyIds,
@@ -1165,10 +1516,15 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         scheduledPosts,
         suggestedAccounts,
         followedHandles,
+        fetchPostById,
         toggleLikePost,
         toggleRepostPost,
         toggleBookmarkPost,
+        sharePost,
         addCommentToPost,
+        toggleLikeComment,
+        addReplyToComment,
+        toggleLikeReply,
         createPost,
         schedulePost,
         publishScheduledNow,

@@ -3,10 +3,21 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { VALIDATION_CONFIG, type MediaKindKey } from './src/config/validationConfig.ts';
+import {
+  validateEmail,
+  validateFullName,
+  validateNumberRule,
+  validatePassword,
+  validatePhoneNumber,
+  validateTextRule,
+  validateUsernameString,
+} from './src/utils/validation.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DATA_DIR = path.resolve(__dirname, '.data');
+const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
 const STORE_PATH = path.join(DATA_DIR, 'syntonia-store.json');
 
 type PartnerStatus = 'Not Applied' | 'Pending Review' | 'Under Verification' | 'Approved';
@@ -22,6 +33,9 @@ type PropertyRequestStatus =
   | 'Fulfilled'
   | 'Closed'
   | 'Cancelled';
+
+type OnboardingStep = 'username' | 'avatar' | 'interests' | 'community' | 'completed';
+type AuthProviderType = 'email' | 'google';
 
 interface ServerUserRecord {
   id: string;
@@ -44,6 +58,12 @@ interface ServerUserRecord {
   partnerStatus: PartnerStatus;
   partnerRole: PartnerRole | null;
   isOfficial?: boolean;
+  avatarUrl?: string;
+  interests?: string[];
+  onboardingCompleted?: boolean;
+  onboardingStep?: OnboardingStep;
+  authProvider?: AuthProviderType;
+  passwordHash?: string;
 }
 
 interface ServerPropertyListing {
@@ -79,6 +99,19 @@ interface ServerPropertyListing {
   approvalStatus: 'Approved' | 'Pending Admin Review';
 }
 
+interface ServerCommentReply {
+  id: string;
+  authorName: string;
+  authorHandle: string;
+  authorInitials: string;
+  isOfficial?: boolean;
+  content: string;
+  mediaImage?: string;
+  createdAt: string;
+  likes: number;
+  likedByUserIds: string[];
+}
+
 interface ServerPostComment {
   id: string;
   authorName: string;
@@ -86,7 +119,11 @@ interface ServerPostComment {
   authorInitials: string;
   isOfficial?: boolean;
   content: string;
+  mediaImage?: string;
   createdAt: string;
+  likes?: number;
+  likedByUserIds?: string[];
+  replies?: ServerCommentReply[];
 }
 
 interface ServerSocialPost {
@@ -108,6 +145,9 @@ interface ServerSocialPost {
   mediaCaption?: string;
   mediaVideoUrl?: string;
   mediaVideoName?: string;
+  mediaVideoThumbnail?: string;
+  mediaVideoDurationSec?: number;
+  mediaVideoMimeType?: string;
   hasVideoPlaceholder?: boolean;
   videoDuration?: string;
   createdAt: string;
@@ -930,7 +970,7 @@ function createInitialStore(): StoreState {
       timestamp: '3h ago',
       createdTimestamp: now - 3 * 3600 * 1000,
       isRead: false,
-      linkTo: '/community',
+      linkTo: '/post/post-1',
     },
     {
       id: 'notif-4',
@@ -972,6 +1012,45 @@ function loadStore(): StoreState {
       const raw = fs.readFileSync(STORE_PATH, 'utf8');
       const parsed = JSON.parse(raw) as StoreState;
       if (parsed && Array.isArray(parsed.users) && Array.isArray(parsed.listings)) {
+        // Normalize legacy comment schemas & notification links seamlessly
+        if (Array.isArray(parsed.posts)) {
+          for (const post of parsed.posts) {
+            post.comments = Array.isArray(post.comments)
+              ? post.comments.map((c) => ({
+                  ...c,
+                  likes: typeof c.likes === 'number' ? c.likes : 0,
+                  likedByUserIds: Array.isArray(c.likedByUserIds) ? c.likedByUserIds : [],
+                  replies: Array.isArray(c.replies)
+                    ? c.replies.map((r) => ({
+                        ...r,
+                        likes: typeof r.likes === 'number' ? r.likes : 0,
+                        likedByUserIds: Array.isArray(r.likedByUserIds) ? r.likedByUserIds : [],
+                      }))
+                    : [],
+                }))
+              : [];
+          }
+        }
+        if (Array.isArray(parsed.notifications)) {
+          for (const n of parsed.notifications) {
+            if (n.id === 'notif-3' && n.linkTo === '/community') {
+              n.linkTo = '/post/post-1';
+            }
+          }
+        }
+        if (Array.isArray(parsed.users)) {
+          for (const u of parsed.users) {
+            if (typeof u.onboardingCompleted !== 'boolean') {
+              u.onboardingCompleted = true;
+            }
+            if (!u.onboardingStep) {
+              u.onboardingStep = u.onboardingCompleted ? 'completed' : 'username';
+            }
+            if (!Array.isArray(u.interests)) {
+              u.interests = [];
+            }
+          }
+        }
         return parsed;
       }
     }
@@ -1047,7 +1126,7 @@ function buildCookieHeader(req: Request, value: string, maxAgeSeconds?: number):
   const https = isCookieHttps(req);
   const parts = [`${SESSION_COOKIE}=${encodeURIComponent(value)}`, 'Path=/', 'HttpOnly'];
   if (https) {
-    parts.push('SameSite=None', 'Secure');
+    parts.push('SameSite=None', 'Secure', 'Partitioned');
   } else {
     parts.push('SameSite=Lax');
   }
@@ -1129,8 +1208,268 @@ function normalizeHandle(handleOrUsername: string): string {
   return String(handleOrUsername || '').trim().replace(/^@+/, '').toLowerCase();
 }
 
+function hashPasswordScrypt(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPasswordScrypt(password: string, storedHash: string): boolean {
+  const [salt, keyHex] = storedHash.split(':');
+  if (!salt || !keyHex) return false;
+  try {
+    const keyBuf = Buffer.from(keyHex, 'hex');
+    const derivedBuf = crypto.scryptSync(password, salt, 64);
+    if (keyBuf.length !== derivedBuf.length) return false;
+    return crypto.timingSafeEqual(keyBuf, derivedBuf);
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeSessionUser(user: ServerUserRecord) {
+  const { passwordHash: _omitted, ...safeUser } = user;
+  return {
+    ...safeUser,
+    onboardingCompleted: safeUser.onboardingCompleted !== false,
+    onboardingStep:
+      safeUser.onboardingStep ||
+      (safeUser.onboardingCompleted === false ? 'username' : 'completed'),
+    interests: Array.isArray(safeUser.interests) ? safeUser.interests : [],
+  };
+}
+
+const RESERVED_USERNAMES = new Set([
+  'admin',
+  'administrator',
+  'syntonia',
+  'syntonia_official',
+  'support',
+  'help',
+  'official',
+  'staff',
+  'moderator',
+  'security',
+  'null',
+  'undefined',
+  'amina_finance',
+  'naija_opps',
+  'zainab_explores',
+]);
+
+function isUsernameTaken(candidate: string, excludeUserId?: string): boolean {
+  const normalized = normalizeHandle(candidate);
+  if (!normalized || RESERVED_USERNAMES.has(normalized)) return true;
+  return store.users.some(
+    (u) => u.id !== excludeUserId && normalizeHandle(u.username) === normalized
+  );
+}
+
+function buildUsernameSuggestions(baseRaw: string, excludeUserId?: string): string[] {
+  const base = normalizeHandle(baseRaw).replace(/[^a-z0-9_]/g, '').slice(0, 18) || 'member';
+  const candidates = [
+    `${base}_ng`,
+    `${base}01`,
+    `${base}_syn`,
+    `${base}_${Math.floor(10 + Math.random() * 89)}`,
+  ];
+  return candidates.filter((c) => c.length >= 3 && c.length <= 24 && !isUsernameTaken(c, excludeUserId)).slice(0, 3);
+}
+
 function isFollowingEdge(followerId: string, targetUserId: string): boolean {
   return store.followEdges.some(([f, t]) => f === followerId && t === targetUserId);
+}
+
+const RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+const VIDEO_DATA_URL_RE = /^data:video\/(?:mp4|webm|ogg);base64,[A-Za-z0-9+/=]+$/i;
+const SAFE_UPLOAD_PATH_RE = /^\/uploads\/[a-z0-9_-]+\/[a-z0-9_.-]+$/i;
+const MAX_MEDIA_STRING_LENGTH = 8 * 1024 * 1024;
+
+function detectBufferMagicMime(buf: Buffer): string | null {
+  if (!buf || buf.length < 4) return null;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  if (
+    buf.length >= 6 &&
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x38 &&
+    (buf[4] === 0x37 || buf[4] === 0x39) &&
+    buf[5] === 0x61
+  ) {
+    return 'image/gif';
+  }
+  if (
+    buf.length >= 12 &&
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  if (
+    buf.length >= 5 &&
+    buf[0] === 0x25 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x44 &&
+    buf[3] === 0x46 &&
+    buf[4] === 0x2d
+  ) {
+    return 'application/pdf';
+  }
+  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+    return 'video/webm';
+  }
+  if (
+    buf.length >= 12 &&
+    buf[4] === 0x66 &&
+    buf[5] === 0x74 &&
+    buf[6] === 0x79 &&
+    buf[7] === 0x70
+  ) {
+    return 'video/mp4';
+  }
+  return null;
+}
+
+function extensionForMime(mime: string): string {
+  switch (mime) {
+    case 'image/jpeg':
+      return 'jpg';
+    case 'image/png':
+      return 'png';
+    case 'image/webp':
+      return 'webp';
+    case 'image/gif':
+      return 'gif';
+    case 'video/mp4':
+      return 'mp4';
+    case 'video/webm':
+      return 'webm';
+    case 'application/pdf':
+      return 'pdf';
+    default:
+      return 'bin';
+  }
+}
+
+function sanitizeImageUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const val = raw.trim();
+  if (!val || val.length > MAX_MEDIA_STRING_LENGTH) return undefined;
+  if (SAFE_UPLOAD_PATH_RE.test(val) && !val.includes('..')) {
+    return val;
+  }
+  if (val.startsWith('/src/assets/') || val.startsWith('/assets/')) {
+    if (val.includes('..') || val.startsWith('//')) return undefined;
+    return val;
+  }
+  if (RASTER_DATA_IMAGE_RE.test(val)) {
+    return val;
+  }
+  try {
+    const parsed = new URL(val);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function sanitizeVideoUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const val = raw.trim();
+  if (!val || val.length > MAX_MEDIA_STRING_LENGTH) return undefined;
+  if (SAFE_UPLOAD_PATH_RE.test(val) && !val.includes('..')) {
+    return val;
+  }
+  if (val.startsWith('/src/assets/') || val.startsWith('/assets/')) {
+    if (val.includes('..') || val.startsWith('//')) return undefined;
+    return val;
+  }
+  if (val.startsWith('blob:') || VIDEO_DATA_URL_RE.test(val)) {
+    return val;
+  }
+  try {
+    const parsed = new URL(val);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function sanitizeListingImages(
+  raw: unknown
+): { id: string; url?: string; svgVariant?: 'floorplan' | 'neighborhood' | 'utilities'; caption: string }[] {
+  if (!Array.isArray(raw)) return [];
+  const clean: {
+    id: string;
+    url?: string;
+    svgVariant?: 'floorplan' | 'neighborhood' | 'utilities';
+    caption: string;
+  }[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const safeUrl = sanitizeImageUrl(obj.url);
+    const svgVariant =
+      obj.svgVariant === 'floorplan' ||
+      obj.svgVariant === 'neighborhood' ||
+      obj.svgVariant === 'utilities'
+        ? obj.svgVariant
+        : undefined;
+    if (!safeUrl && !svgVariant) continue;
+    clean.push({
+      id:
+        typeof obj.id === 'string' && obj.id.trim()
+          ? obj.id.trim().slice(0, 64)
+          : `img-${Date.now()}-${i}`,
+      ...(safeUrl ? { url: safeUrl } : {}),
+      ...(svgVariant ? { svgVariant } : {}),
+      caption:
+        typeof obj.caption === 'string' && obj.caption.trim()
+          ? obj.caption.trim().slice(0, 120)
+          : `Property photograph ${i + 1}`,
+    });
+  }
+  return clean;
+}
+
+function calculateServerAge(dobString: string): number | null {
+  if (!dobString) return null;
+  const dob = new Date(dobString);
+  if (Number.isNaN(dob.getTime())) return null;
+  const today = new Date();
+  let age = today.getFullYear() - dob.getFullYear();
+  const monthDiff = today.getMonth() - dob.getMonth();
+  if (monthDiff < 0 || (monthDiff === 0 && today.getDate() < dob.getDate())) {
+    age--;
+  }
+  return age;
 }
 
 function hydratePostForUser(post: ServerSocialPost, viewer: ServerUserRecord | null) {
@@ -1138,6 +1477,39 @@ function hydratePostForUser(post: ServerSocialPost, viewer: ServerUserRecord | n
   const author = store.users.find(
     (u) => u.id === post.authorId || normalizeHandle(u.username) === normalizeHandle(post.authorHandle)
   );
+  const hydratedComments = (Array.isArray(post.comments) ? post.comments : []).map((comment) => {
+    const commentLikedBy = Array.isArray(comment.likedByUserIds) ? comment.likedByUserIds : [];
+    const hydratedReplies = (Array.isArray(comment.replies) ? comment.replies : []).map((reply) => {
+      const replyLikedBy = Array.isArray(reply.likedByUserIds) ? reply.likedByUserIds : [];
+      return {
+        id: reply.id,
+        authorName: reply.authorName,
+        authorHandle: reply.authorHandle,
+        authorInitials: reply.authorInitials,
+        isOfficial: reply.isOfficial,
+        content: reply.content,
+        mediaImage: reply.mediaImage,
+        createdAt: reply.createdAt,
+        likes: typeof reply.likes === 'number' ? reply.likes : replyLikedBy.length,
+        isLiked: viewerId ? replyLikedBy.includes(viewerId) : false,
+      };
+    });
+
+    return {
+      id: comment.id,
+      authorName: comment.authorName,
+      authorHandle: comment.authorHandle,
+      authorInitials: comment.authorInitials,
+      isOfficial: comment.isOfficial,
+      content: comment.content,
+      mediaImage: comment.mediaImage,
+      createdAt: comment.createdAt,
+      likes: typeof comment.likes === 'number' ? comment.likes : commentLikedBy.length,
+      isLiked: viewerId ? commentLikedBy.includes(viewerId) : false,
+      replies: hydratedReplies,
+    };
+  });
+
   return {
     id: post.id,
     authorId: post.authorId,
@@ -1157,13 +1529,16 @@ function hydratePostForUser(post: ServerSocialPost, viewer: ServerUserRecord | n
     mediaCaption: post.mediaCaption,
     mediaVideoUrl: post.mediaVideoUrl,
     mediaVideoName: post.mediaVideoName,
+    mediaVideoThumbnail: post.mediaVideoThumbnail,
+    mediaVideoDurationSec: post.mediaVideoDurationSec,
+    mediaVideoMimeType: post.mediaVideoMimeType,
     hasVideoPlaceholder: post.hasVideoPlaceholder,
     videoDuration: post.videoDuration,
     createdAt: post.createdAt,
     likes: post.likes,
     reposts: post.reposts,
     shares: post.shares,
-    comments: post.comments,
+    comments: hydratedComments,
     isLiked: viewerId ? post.likedByUserIds.includes(viewerId) : false,
     isReposted: viewerId ? post.repostedByUserIds.includes(viewerId) : false,
     isBookmarked: viewerId ? post.bookmarkedByUserIds.includes(viewerId) : false,
@@ -1340,6 +1715,122 @@ function dispatchPropertyRequestNotifications(requestRecord: ServerPropertyReque
 
 async function startServer() {
   const app = express();
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+  app.use(
+    '/uploads',
+    (_req, res, next) => {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      next();
+    },
+    express.static(UPLOADS_DIR, { maxAge: '7d' })
+  );
+
+  // Authenticated raw media upload endpoint supporting images, MP4/WebM videos, and PDF evidence
+  app.post(
+    '/api/media/upload',
+    validateSameOrigin,
+    requireAuth,
+    express.raw({ type: '*/*', limit: '105mb' }),
+    (req, res) => {
+      const authUser = (req as Request & { authUser: ServerUserRecord }).authUser;
+      const kindHeader = String(req.headers['x-media-kind'] || 'social-image').trim() as MediaKindKey;
+      const allowedKinds: MediaKindKey[] = [
+        'property-image',
+        'social-image',
+        'social-video',
+        'comment-image',
+        'avatar-image',
+        'advocacy-evidence',
+      ];
+      if (!allowedKinds.includes(kindHeader)) {
+        res.status(400).json({ error: 'Invalid media category.' });
+        return;
+      }
+
+      const buf = Buffer.isBuffer(req.body) ? req.body : null;
+      if (!buf || buf.length === 0) {
+        res.status(400).json({ error: 'Uploaded file payload is empty.' });
+        return;
+      }
+
+      const detectedMime = detectBufferMagicMime(buf);
+      if (!detectedMime) {
+        res.status(400).json({ error: 'Unsupported or corrupted file signature.' });
+        return;
+      }
+
+      let maxBytes: number = VALIDATION_CONFIG.media.socialImage.maxBytes;
+      let allowedMimes: readonly string[] = VALIDATION_CONFIG.media.socialImage.allowedMimeTypes;
+      let bucketFolder = 'social-media';
+
+      if (kindHeader === 'property-image') {
+        maxBytes = VALIDATION_CONFIG.media.propertyImage.maxBytes;
+        allowedMimes = VALIDATION_CONFIG.media.propertyImage.allowedMimeTypes;
+        bucketFolder = 'property-images';
+      } else if (kindHeader === 'social-video') {
+        maxBytes = VALIDATION_CONFIG.media.socialVideo.maxBytes;
+        allowedMimes = VALIDATION_CONFIG.media.socialVideo.allowedMimeTypes;
+        bucketFolder = 'social-videos';
+      } else if (kindHeader === 'comment-image') {
+        maxBytes = VALIDATION_CONFIG.media.commentImage.maxBytes;
+        allowedMimes = VALIDATION_CONFIG.media.commentImage.allowedMimeTypes;
+        bucketFolder = 'social-media';
+      } else if (kindHeader === 'avatar-image') {
+        maxBytes = VALIDATION_CONFIG.media.avatarImage.maxBytes;
+        allowedMimes = VALIDATION_CONFIG.media.avatarImage.allowedMimeTypes;
+        bucketFolder = 'avatars';
+      } else if (kindHeader === 'advocacy-evidence') {
+        bucketFolder = 'advocacy-evidence';
+        if (VALIDATION_CONFIG.media.advocacyEvidence.allowedVideoMimeTypes.includes(detectedMime)) {
+          maxBytes = VALIDATION_CONFIG.media.advocacyEvidence.maxVideoBytes;
+          allowedMimes = VALIDATION_CONFIG.media.advocacyEvidence.allowedVideoMimeTypes;
+        } else if (VALIDATION_CONFIG.media.advocacyEvidence.allowedDocumentMimeTypes.includes(detectedMime)) {
+          maxBytes = VALIDATION_CONFIG.media.advocacyEvidence.maxDocumentBytes;
+          allowedMimes = VALIDATION_CONFIG.media.advocacyEvidence.allowedDocumentMimeTypes;
+        } else {
+          maxBytes = VALIDATION_CONFIG.media.advocacyEvidence.maxImageBytes;
+          allowedMimes = VALIDATION_CONFIG.media.advocacyEvidence.allowedImageMimeTypes;
+        }
+      }
+
+      if (!allowedMimes.includes(detectedMime)) {
+        res.status(400).json({ error: `Unsupported file format (${detectedMime}) for ${kindHeader}.` });
+        return;
+      }
+
+      if (buf.length > maxBytes) {
+        res.status(413).json({
+          error: `File exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB size limit.`,
+        });
+        return;
+      }
+
+      const ext = extensionForMime(detectedMime);
+      const bucketDir = path.resolve(UPLOADS_DIR, bucketFolder);
+      if (!bucketDir.startsWith(UPLOADS_DIR + path.sep)) {
+        res.status(400).json({ error: 'Invalid upload destination.' });
+        return;
+      }
+      fs.mkdirSync(bucketDir, { recursive: true });
+
+      const safeFilename = `${Date.now()}-${crypto.randomUUID()}.${ext}`;
+      const targetPath = path.resolve(bucketDir, safeFilename);
+      if (!targetPath.startsWith(bucketDir + path.sep)) {
+        res.status(400).json({ error: 'Invalid upload file path.' });
+        return;
+      }
+
+      fs.writeFileSync(targetPath, buf);
+      res.status(201).json({
+        url: `/uploads/${bucketFolder}/${safeFilename}`,
+        mimeType: detectedMime,
+        sizeBytes: buf.length,
+        storagePath: `${authUser.id}/${bucketFolder}/${safeFilename}`,
+      });
+    }
+  );
+
   app.use(express.json({ limit: '15mb' }));
   app.use('/api', validateSameOrigin);
 
@@ -1347,56 +1838,170 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // ---------------- AUTH & SESSION ----------------
+  // ---------------- AUTH, ONBOARDING & SESSION ----------------
   app.get('/api/auth/me', (req, res) => {
     const cookies = parseCookies(req.headers.cookie);
     const sid = cookies[SESSION_COOKIE];
-    if (sid === LOGGED_OUT_TOKEN) {
+    if (!sid || sid === LOGGED_OUT_TOKEN) {
       res.json({ user: null, authenticated: false });
       return;
     }
 
-    let user = getExplicitSessionUser(req);
+    const user = getExplicitSessionUser(req);
     if (!user) {
-      // Auto-initialize default demo ordinary tenant session on first browser visit
-      user = store.users.find((u) => u.id === 'user-tenant-demo')!;
-      setSessionCookie(req, res, user.id);
+      res.json({ user: null, authenticated: false });
+      return;
     }
-    res.json({ user, authenticated: true });
+    res.json({ user: sanitizeSessionUser(user), authenticated: true });
+  });
+
+  app.get('/api/auth/check-username', (req, res) => {
+    const viewer = getExplicitSessionUser(req);
+    const raw = String(req.query?.username || '');
+    const stripped = raw.trim().replace(/^@+/, '');
+    const normalized = stripped.toLowerCase();
+
+    if (!stripped || /\s/.test(stripped)) {
+      res.json({ available: false, reason: 'Usernames cannot contain spaces.' });
+      return;
+    }
+    if (!/^[a-z0-9_]{3,24}$/.test(normalized)) {
+      res.json({
+        available: false,
+        reason: 'Use 3–24 letters, numbers, or underscores (_).',
+      });
+      return;
+    }
+    if (normalized.startsWith('_') || normalized.endsWith('_') || normalized.includes('__')) {
+      res.json({
+        available: false,
+        reason: 'Avoid leading, trailing, or consecutive underscores.',
+      });
+      return;
+    }
+    if (isUsernameTaken(normalized, viewer?.id)) {
+      res.json({
+        available: false,
+        reason: `@${normalized} is already taken. Try another username.`,
+        suggestions: buildUsernameSuggestions(normalized, viewer?.id),
+      });
+      return;
+    }
+
+    res.json({ available: true });
   });
 
   app.post('/api/auth/login', (req, res) => {
-    const email = String(req.body?.email || '').trim().toLowerCase();
-    const matched = store.users.find((u) => u.email.toLowerCase() === email);
-    const targetUser = matched || store.users.find((u) => u.id === 'user-tenant-demo')!;
-    setSessionCookie(req, res, targetUser.id);
-    res.json({ user: targetUser });
+    const identifierRaw = String(req.body?.identifier || req.body?.email || '').trim();
+    const password = String(req.body?.password || '');
+
+    if (!identifierRaw) {
+      res.status(400).json({ error: 'Enter your email address or phone number.' });
+      return;
+    }
+
+    const lowerEmail = identifierRaw.toLowerCase();
+    const digitsOnly = identifierRaw.replace(/\D/g, '');
+    const matched = store.users.find((u) => {
+      if (u.email.toLowerCase() === lowerEmail) return true;
+      if (digitsOnly.length >= 10) {
+        const userDigits = String(u.phone || '').replace(/\D/g, '');
+        return Boolean(userDigits && userDigits === digitsOnly);
+      }
+      return false;
+    });
+
+    if (!matched) {
+      res.status(401).json({
+        code: 'ACCOUNT_NOT_FOUND',
+        error: 'No account matches that email address or phone number.',
+      });
+      return;
+    }
+
+    if (matched.passwordHash) {
+      if (!password || !verifyPasswordScrypt(password, matched.passwordHash)) {
+        res.status(401).json({
+          code: 'WRONG_PASSWORD',
+          error: 'Incorrect password. Please check your password and try again.',
+        });
+        return;
+      }
+    }
+
+    setSessionCookie(req, res, matched.id);
+    res.json({ user: sanitizeSessionUser(matched) });
   });
 
   app.post('/api/auth/register', (req, res) => {
-    const fullName = String(req.body?.fullName || '').trim();
-    const username = normalizeHandle(String(req.body?.username || ''));
+    const firstName = String(req.body?.firstName || '').trim().slice(0, 60);
+    const lastName = String(req.body?.lastName || '').trim().slice(0, 60);
+    const combinedName =
+      String(req.body?.fullName || '').trim().slice(0, 120) ||
+      `${firstName} ${lastName}`.trim();
+    const rawUsername = req.body?.username ? normalizeHandle(String(req.body.username)) : '';
     const email = String(req.body?.email || '').trim().toLowerCase();
+    const dob = String(req.body?.dob || '').trim();
+    const acceptedTerms = req.body?.acceptedTerms === true;
     const state = String(req.body?.state || 'Lagos').trim();
-    const phone = String(req.body?.phone || '').trim();
+    const phone = String(req.body?.phone || '').trim().slice(0, 30);
+    const password = String(req.body?.password || '');
     const promoCodeUsed = String(req.body?.promoCode || 'NONE').trim().toUpperCase() || 'NONE';
+    const authProvider: AuthProviderType = req.body?.authProvider === 'google' ? 'google' : 'email';
 
-    if (!fullName || !username || !email) {
-      res.status(400).json({ error: 'Missing required registration details.' });
+    const nameCheck = validateFullName(combinedName);
+    if (!nameCheck.valid) {
+      res.status(400).json({ error: nameCheck.error || 'Enter your full name (at least 2 words).' });
+      return;
+    }
+    const emailCheck = validateEmail(email);
+    if (!emailCheck.valid) {
+      res.status(400).json({ error: emailCheck.error || 'Provide a valid email address.' });
+      return;
+    }
+    const phoneCheck = validatePhoneNumber(phone, true);
+    if (!phoneCheck.valid) {
+      res.status(400).json({ error: phoneCheck.error || 'Provide a valid phone number.' });
+      return;
+    }
+    const passwordCheck = validatePassword(password);
+    if (!passwordCheck.valid) {
+      res.status(400).json({ error: passwordCheck.error || 'Password must be at least 8 characters long.' });
+      return;
+    }
+    if (rawUsername) {
+      const usernameCheck = validateUsernameString(rawUsername);
+      if (!usernameCheck.valid) {
+        res.status(400).json({ error: usernameCheck.error });
+        return;
+      }
+    }
+    const age = calculateServerAge(dob);
+    if (age === null || age < VALIDATION_CONFIG.account.minAgeYears) {
+      res.status(400).json({
+        error: 'Access denied: Syntonía accounts are restricted to adults aged 18 years and above.',
+      });
+      return;
+    }
+    if (!acceptedTerms) {
+      res.status(400).json({ error: 'You must accept Syntonía Terms and Conditions to register.' });
       return;
     }
     if (store.users.some((u) => u.email.toLowerCase() === email)) {
-      res.status(409).json({ error: 'An account with this email already exists.' });
+      res.status(409).json({
+        error: 'An account with this email address already exists. Log in instead.',
+      });
       return;
     }
-    if (store.users.some((u) => normalizeHandle(u.username) === username)) {
+    if (rawUsername && isUsernameTaken(rawUsername)) {
       res.status(409).json({ error: 'This username is already taken.' });
       return;
     }
 
     const initials =
-      fullName
+      combinedName
         .split(' ')
+        .filter(Boolean)
         .map((p) => p[0])
         .join('')
         .slice(0, 2)
@@ -1406,8 +2011,8 @@ async function startServer() {
       id: `user-${Date.now()}`,
       email,
       phone,
-      fullName,
-      username,
+      fullName: combinedName,
+      username: rawUsername,
       initials,
       bio: `Syntonía member in ${state}.`,
       state,
@@ -1422,20 +2027,154 @@ async function startServer() {
       accountType: 'tenant',
       partnerStatus: 'Not Applied',
       partnerRole: null,
+      interests: [],
+      onboardingCompleted: false,
+      onboardingStep: rawUsername ? 'avatar' : 'username',
+      authProvider,
+      passwordHash: hashPasswordScrypt(password),
     };
 
     store.users.push(newUser);
     persistStore(store);
     setSessionCookie(req, res, newUser.id);
-    res.status(201).json({ user: newUser });
+    res.status(201).json({ user: sanitizeSessionUser(newUser) });
+  });
+
+  app.patch('/api/auth/onboarding', requireAuth, (req, res) => {
+    const authUser = (req as Request & { authUser: ServerUserRecord }).authUser;
+    const body = req.body || {};
+
+    if (typeof body.username === 'string') {
+      const normalized = normalizeHandle(body.username);
+      if (!/^[a-z0-9_]{3,24}$/.test(normalized) || normalized.startsWith('_') || normalized.endsWith('_') || normalized.includes('__')) {
+        res.status(400).json({
+          error: 'Use 3–24 letters, numbers, or underscores without spaces.',
+        });
+        return;
+      }
+      if (isUsernameTaken(normalized, authUser.id)) {
+        res.status(409).json({
+          error: `@${normalized} is already taken. Choose a different username.`,
+        });
+        return;
+      }
+      authUser.username = normalized;
+    }
+
+    if (typeof body.avatarUrl === 'string') {
+      const safeAvatar = sanitizeImageUrl(body.avatarUrl);
+      if (!safeAvatar) {
+        res.status(400).json({ error: 'Please upload a valid profile picture image.' });
+        return;
+      }
+      authUser.avatarUrl = safeAvatar;
+    }
+
+    if (Array.isArray(body.interests)) {
+      const cleanInterests = Array.from(
+        new Set<string>(
+          body.interests
+            .map((item: unknown) => String(item || '').trim().slice(0, 60))
+            .filter(Boolean)
+        )
+      ).slice(0, 17);
+      authUser.interests = cleanInterests;
+    }
+
+    if (
+      body.onboardingStep === 'username' ||
+      body.onboardingStep === 'avatar' ||
+      body.onboardingStep === 'interests' ||
+      body.onboardingStep === 'community'
+    ) {
+      authUser.onboardingStep = body.onboardingStep;
+    }
+
+    persistStore(store);
+    res.json({ user: sanitizeSessionUser(authUser) });
+  });
+
+  app.post('/api/auth/onboarding/complete', requireAuth, (req, res) => {
+    const authUser = (req as Request & { authUser: ServerUserRecord }).authUser;
+    const body = req.body || {};
+
+    if (!authUser.username || isUsernameTaken(authUser.username, authUser.id)) {
+      res.status(400).json({ error: 'Choose a valid, unique username before continuing.' });
+      return;
+    }
+    if (!authUser.avatarUrl) {
+      res.status(400).json({ error: 'A profile picture is required to complete registration.' });
+      return;
+    }
+    if (!Array.isArray(authUser.interests) || authUser.interests.length < 3) {
+      res.status(400).json({ error: 'Select at least 3 interests before finishing onboarding.' });
+      return;
+    }
+
+    if (Array.isArray(body.followedHandles)) {
+      for (const rawHandle of body.followedHandles) {
+        const cleanHandle = normalizeHandle(String(rawHandle || ''));
+        if (!cleanHandle) continue;
+        const target = store.users.find((u) => normalizeHandle(u.username) === cleanHandle);
+        if (target && target.id !== authUser.id && !isFollowingEdge(authUser.id, target.id)) {
+          store.followEdges.push([authUser.id, target.id]);
+          target.followersCount = (target.followersCount || 0) + 1;
+          authUser.followingCount = (authUser.followingCount || 0) + 1;
+        }
+      }
+    }
+
+    authUser.onboardingCompleted = true;
+    authUser.onboardingStep = 'completed';
+    persistStore(store);
+    res.json({ user: sanitizeSessionUser(authUser) });
   });
 
   app.post('/api/auth/switch-account', (req, res) => {
     const mode = String(req.body?.mode || 'tenant');
+    if (mode === 'new-onboarding') {
+      const existingPreviewIdx = store.users.findIndex((u) => u.id === 'user-onboarding-preview');
+      const freshPreviewUser: ServerUserRecord = {
+        id: 'user-onboarding-preview',
+        email: 'new.member@example.ng',
+        phone: '08050001122',
+        fullName: 'Toluwanimi Adesina',
+        username: '',
+        initials: 'TA',
+        bio: 'New Syntonía member in Lagos.',
+        state: 'Lagos',
+        city: 'Yaba',
+        joinedDate: 'December 2026',
+        pulseScore: 100,
+        followersCount: 0,
+        followingCount: 0,
+        roommateSearchActive: false,
+        showLikedPostsPublicly: true,
+        promoCodeUsed: 'NONE',
+        accountType: 'tenant',
+        partnerStatus: 'Not Applied',
+        partnerRole: null,
+        interests: [],
+        onboardingCompleted: false,
+        onboardingStep: 'username',
+        authProvider: 'email',
+      };
+      if (existingPreviewIdx >= 0) {
+        store.users[existingPreviewIdx] = freshPreviewUser;
+      } else {
+        store.users.push(freshPreviewUser);
+      }
+      persistStore(store);
+      setSessionCookie(req, res, freshPreviewUser.id);
+      res.json({ user: sanitizeSessionUser(freshPreviewUser) });
+      return;
+    }
     if (mode === 'admin') {
       const adminUser = store.users.find((u) => u.id === 'user-admin-demo')!;
+      adminUser.onboardingCompleted = true;
+      adminUser.onboardingStep = 'completed';
       setSessionCookie(req, res, adminUser.id);
-      res.json({ user: adminUser });
+      res.json({ user: sanitizeSessionUser(adminUser) });
       return;
     }
     if (mode === 'approved-partner') {
@@ -1443,16 +2182,20 @@ async function startServer() {
       partnerUser.accountType = 'partner';
       partnerUser.partnerStatus = 'Approved';
       partnerUser.partnerRole = (req.body?.role as PartnerRole) || 'Landlord';
+      partnerUser.onboardingCompleted = true;
+      partnerUser.onboardingStep = 'completed';
       persistStore(store);
       setSessionCookie(req, res, partnerUser.id);
-      res.json({ user: partnerUser });
+      res.json({ user: sanitizeSessionUser(partnerUser) });
       return;
     }
     if (mode === 'approved-partner-abuja') {
       const abujaPartner = store.users.find((u) => u.id === 'user-partner-abuja')!;
+      abujaPartner.onboardingCompleted = true;
+      abujaPartner.onboardingStep = 'completed';
       persistStore(store);
       setSessionCookie(req, res, abujaPartner.id);
-      res.json({ user: abujaPartner });
+      res.json({ user: sanitizeSessionUser(abujaPartner) });
       return;
     }
     if (mode === 'pending-partner') {
@@ -1460,18 +2203,22 @@ async function startServer() {
       tenant.accountType = 'tenant';
       tenant.partnerStatus = 'Pending Review';
       tenant.partnerRole = (req.body?.role as PartnerRole) || 'Landlord';
+      tenant.onboardingCompleted = true;
+      tenant.onboardingStep = 'completed';
       persistStore(store);
       setSessionCookie(req, res, tenant.id);
-      res.json({ user: tenant });
+      res.json({ user: sanitizeSessionUser(tenant) });
       return;
     }
     const tenantUser = store.users.find((u) => u.id === 'user-tenant-demo')!;
     tenantUser.accountType = 'tenant';
     tenantUser.partnerStatus = 'Not Applied';
     tenantUser.partnerRole = null;
+    tenantUser.onboardingCompleted = true;
+    tenantUser.onboardingStep = 'completed';
     persistStore(store);
     setSessionCookie(req, res, tenantUser.id);
-    res.json({ user: tenantUser });
+    res.json({ user: sanitizeSessionUser(tenantUser) });
   });
 
   app.post('/api/auth/logout', (req, res) => {
@@ -1485,20 +2232,55 @@ async function startServer() {
   app.patch('/api/auth/profile', requireAuth, (req, res) => {
     const authUser = (req as Request & { authUser: ServerUserRecord }).authUser;
     const body = req.body || {};
-    if (typeof body.fullName === 'string' && body.fullName.trim()) {
-      authUser.fullName = body.fullName.trim().slice(0, 80);
+    if (typeof body.fullName === 'string') {
+      const nameCheck = validateFullName(body.fullName);
+      if (!nameCheck.valid) {
+        res.status(400).json({ error: nameCheck.error });
+        return;
+      }
+      authUser.fullName = nameCheck.cleanedText || body.fullName.trim().slice(0, 120);
       authUser.initials =
         authUser.fullName
           .split(' ')
+          .filter(Boolean)
           .map((p) => p[0])
           .join('')
           .slice(0, 2)
           .toUpperCase() || authUser.initials;
     }
-    if (typeof body.bio === 'string') authUser.bio = body.bio.trim().slice(0, 280);
+    if (typeof body.bio === 'string') {
+      const bioCheck = validateTextRule('profileBio', body.bio);
+      if (!bioCheck.valid) {
+        res.status(400).json({ error: bioCheck.error });
+        return;
+      }
+      authUser.bio = bioCheck.cleanedText ?? '';
+    }
     if (typeof body.state === 'string' && body.state.trim()) authUser.state = body.state.trim();
-    if (typeof body.city === 'string' && body.city.trim()) authUser.city = body.city.trim();
-    if (typeof body.phone === 'string') authUser.phone = body.phone.trim().slice(0, 30);
+    if (typeof body.city === 'string') {
+      const cityCheck = validateTextRule('locationText', body.city);
+      if (!cityCheck.valid) {
+        res.status(400).json({ error: cityCheck.error });
+        return;
+      }
+      authUser.city = cityCheck.cleanedText || body.city.trim();
+    }
+    if (typeof body.phone === 'string' && body.phone.trim()) {
+      const phoneCheck = validatePhoneNumber(body.phone, false);
+      if (!phoneCheck.valid) {
+        res.status(400).json({ error: phoneCheck.error });
+        return;
+      }
+      authUser.phone = phoneCheck.cleanedText || body.phone.trim().slice(0, 30);
+    }
+    if (typeof body.avatarUrl === 'string') {
+      const safeAvatar = sanitizeImageUrl(body.avatarUrl);
+      if (body.avatarUrl.trim() && !safeAvatar) {
+        res.status(400).json({ error: 'Invalid profile photo URL.' });
+        return;
+      }
+      authUser.avatarUrl = safeAvatar;
+    }
     if (typeof body.roommateSearchActive === 'boolean') {
       authUser.roommateSearchActive = body.roommateSearchActive;
     }
@@ -1506,7 +2288,7 @@ async function startServer() {
       authUser.showLikedPostsPublicly = body.showLikedPostsPublicly;
     }
     persistStore(store);
-    res.json({ user: authUser });
+    res.json({ user: sanitizeSessionUser(authUser) });
   });
 
   // ---------------- HOMEPAGE FEED & SOCIAL ----------------
@@ -1546,17 +2328,50 @@ async function startServer() {
     res.json({ posts: sorted });
   });
 
+  app.get('/api/posts/:id', (req, res) => {
+    const viewer = getExplicitSessionUser(req) || store.users.find((u) => u.id === 'user-tenant-demo')!;
+    const post = store.posts.find((p) => p.id === req.params.id);
+    if (!post) {
+      res.status(404).json({ error: 'Post not found.' });
+      return;
+    }
+    res.json({ post: hydratePostForUser(post, viewer) });
+  });
+
   app.post('/api/posts', requireAuth, (req, res) => {
     const authUser = (req as Request & { authUser: ServerUserRecord }).authUser;
     const body = req.body || {};
-    const content = String(body.content || '').trim();
-    if (!content) {
-      res.status(400).json({ error: 'Post content cannot be empty.' });
+    const rawContent = String(body.content || '');
+    const postCheck = validateTextRule('socialPost', rawContent);
+    if (!postCheck.valid) {
+      res.status(400).json({ error: postCheck.error });
       return;
     }
 
+    const content = postCheck.cleanedText || '';
+    const safeMediaImage = sanitizeImageUrl(body.mediaImage);
+    const safeMediaImages = Array.isArray(body.mediaImages)
+      ? body.mediaImages
+          .map((u: unknown) => sanitizeImageUrl(u))
+          .filter((u: string | undefined): u is string => Boolean(u))
+          .slice(0, VALIDATION_CONFIG.media.socialImage.maxCount)
+      : undefined;
+    const safeMediaVideoUrl = sanitizeVideoUrl(body.mediaVideoUrl);
+    const safeVideoThumb = sanitizeImageUrl(body.mediaVideoThumbnail);
+
+    const allowedCategories: ServerSocialPost['category'][] = [
+      'Education',
+      'Opportunities',
+      'Entertainment',
+      'Technology',
+      'Business',
+      'News & Gists',
+      'Housing',
+    ];
+    const category = allowedCategories.includes(body.category) ? body.category : 'Housing';
+
     const hashtags = Array.isArray(body.hashtags) && body.hashtags.length > 0
-      ? body.hashtags.map((h: unknown) => String(h).trim()).filter(Boolean)
+      ? body.hashtags.map((h: unknown) => String(h).trim()).filter(Boolean).slice(0, 12)
       : ['#Syntonia'];
 
     const newPost: ServerSocialPost = {
@@ -1569,16 +2384,26 @@ async function startServer() {
       authorState: authUser.state,
       authorPulse: authUser.pulseScore,
       isOfficial: authUser.isOfficial,
-      category: body.category || 'Housing',
+      category,
       feedScope: ['for-you', 'nigeria'],
       content,
       hashtags,
-      mediaImage: typeof body.mediaImage === 'string' ? body.mediaImage : undefined,
-      mediaImages: Array.isArray(body.mediaImages) ? body.mediaImages : undefined,
-      mediaVideoUrl: typeof body.mediaVideoUrl === 'string' ? body.mediaVideoUrl : undefined,
-      mediaVideoName: typeof body.mediaVideoName === 'string' ? body.mediaVideoName : undefined,
+      mediaImage: safeMediaImage,
+      mediaImages: safeMediaImages && safeMediaImages.length > 0 ? safeMediaImages : undefined,
+      mediaVideoUrl: safeMediaVideoUrl,
+      mediaVideoName: typeof body.mediaVideoName === 'string' ? body.mediaVideoName.slice(0, 120) : undefined,
+      mediaVideoThumbnail: safeVideoThumb,
+      mediaVideoDurationSec:
+        typeof body.mediaVideoDurationSec === 'number' && Number.isFinite(body.mediaVideoDurationSec)
+          ? Math.max(0, Math.round(body.mediaVideoDurationSec))
+          : undefined,
       hasVideoPlaceholder: Boolean(body.hasVideoPlaceholder),
-      videoDuration: body.hasVideoPlaceholder ? '01:30' : undefined,
+      videoDuration:
+        typeof body.videoDuration === 'string'
+          ? body.videoDuration.slice(0, 16)
+          : body.hasVideoPlaceholder
+          ? '01:30'
+          : undefined,
       createdAt: 'Just now',
       createdTimestamp: Date.now(),
       likes: 0,
@@ -1615,7 +2440,7 @@ async function startServer() {
           type: 'like',
           title: `${authUser.fullName} liked your post`,
           description: post.content.slice(0, 90),
-          linkTo: `/u/${authUser.username}`,
+          linkTo: `/post/${encodeURIComponent(post.id)}`,
         });
       }
     }
@@ -1659,6 +2484,18 @@ async function startServer() {
     res.json({ post: hydratePostForUser(post, authUser) });
   });
 
+  app.post('/api/posts/:id/share', requireAuth, (req, res) => {
+    const authUser = (req as Request & { authUser: ServerUserRecord }).authUser;
+    const post = store.posts.find((p) => p.id === req.params.id);
+    if (!post) {
+      res.status(404).json({ error: 'Post not found.' });
+      return;
+    }
+    post.shares += 1;
+    persistStore(store);
+    res.json({ post: hydratePostForUser(post, authUser) });
+  });
+
   app.post('/api/posts/:id/comment', requireAuth, (req, res) => {
     const authUser = (req as Request & { authUser: ServerUserRecord }).authUser;
     const post = store.posts.find((p) => p.id === req.params.id);
@@ -1666,32 +2503,165 @@ async function startServer() {
       res.status(404).json({ error: 'Post not found.' });
       return;
     }
-    const content = String(req.body?.content || '').trim();
-    if (!content) {
-      res.status(400).json({ error: 'Comment cannot be empty.' });
+    const rawContent = String(req.body?.content || '');
+    const commentCheck = validateTextRule('comment', rawContent);
+    if (!commentCheck.valid) {
+      res.status(400).json({ error: commentCheck.error });
       return;
     }
+    const content = commentCheck.cleanedText || '';
+    const hasRawImage = req.body?.mediaImage !== undefined && req.body?.mediaImage !== null && String(req.body?.mediaImage).trim() !== '';
+    const safeImage = hasRawImage ? sanitizeImageUrl(req.body?.mediaImage) : undefined;
+    if (hasRawImage && !safeImage) {
+      res.status(400).json({ error: 'Unsupported or unsafe comment image format.' });
+      return;
+    }
+
     const comment: ServerPostComment = {
-      id: `c-${Date.now()}`,
+      id: `c-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       authorName: authUser.fullName,
       authorHandle: `@${authUser.username}`,
       authorInitials: authUser.initials,
       isOfficial: authUser.isOfficial,
       content,
+      mediaImage: safeImage,
       createdAt: 'Just now',
+      likes: 0,
+      likedByUserIds: [],
+      replies: [],
     };
     post.comments.push(comment);
     if (post.authorId !== authUser.id) {
       addNotification({
         recipientId: post.authorId,
         type: 'comment',
-        title: `${authUser.fullName} replied to your post`,
-        description: content.slice(0, 90),
-        linkTo: `/u/${authUser.username}`,
+        title: `${authUser.fullName} commented on your post`,
+        description: content ? content.slice(0, 90) : 'Attached an image to your post',
+        linkTo: `/post/${encodeURIComponent(post.id)}`,
       });
     }
     persistStore(store);
-    res.status(201).json({ post: hydratePostForUser(post, authUser), comment });
+    const hydrated = hydratePostForUser(post, authUser);
+    const hydratedComment = hydrated.comments.find((c) => c.id === comment.id);
+    res.status(201).json({ post: hydrated, comment: hydratedComment });
+  });
+
+  app.post('/api/posts/:id/comments/:commentId/like', requireAuth, (req, res) => {
+    const authUser = (req as Request & { authUser: ServerUserRecord }).authUser;
+    const post = store.posts.find((p) => p.id === req.params.id);
+    if (!post) {
+      res.status(404).json({ error: 'Post not found.' });
+      return;
+    }
+    const comment = post.comments.find((c) => c.id === req.params.commentId);
+    if (!comment) {
+      res.status(404).json({ error: 'Comment not found.' });
+      return;
+    }
+    if (!Array.isArray(comment.likedByUserIds)) comment.likedByUserIds = [];
+    if (typeof comment.likes !== 'number') comment.likes = comment.likedByUserIds.length;
+
+    const alreadyLiked = comment.likedByUserIds.includes(authUser.id);
+    if (alreadyLiked) {
+      comment.likedByUserIds = comment.likedByUserIds.filter((id) => id !== authUser.id);
+      comment.likes = Math.max(0, comment.likes - 1);
+    } else {
+      comment.likedByUserIds.push(authUser.id);
+      comment.likes += 1;
+    }
+    persistStore(store);
+    res.json({ post: hydratePostForUser(post, authUser) });
+  });
+
+  app.post('/api/posts/:id/comments/:commentId/reply', requireAuth, (req, res) => {
+    const authUser = (req as Request & { authUser: ServerUserRecord }).authUser;
+    const post = store.posts.find((p) => p.id === req.params.id);
+    if (!post) {
+      res.status(404).json({ error: 'Post not found.' });
+      return;
+    }
+    const comment = post.comments.find((c) => c.id === req.params.commentId);
+    if (!comment) {
+      res.status(404).json({ error: 'Comment not found.' });
+      return;
+    }
+    const rawContent = String(req.body?.content || '');
+    const replyCheck = validateTextRule('comment', rawContent);
+    if (!replyCheck.valid) {
+      res.status(400).json({ error: replyCheck.error });
+      return;
+    }
+    const content = replyCheck.cleanedText || '';
+    const hasRawImage = req.body?.mediaImage !== undefined && req.body?.mediaImage !== null && String(req.body?.mediaImage).trim() !== '';
+    const safeImage = hasRawImage ? sanitizeImageUrl(req.body?.mediaImage) : undefined;
+    if (hasRawImage && !safeImage) {
+      res.status(400).json({ error: 'Unsupported or unsafe reply image format.' });
+      return;
+    }
+
+    if (!Array.isArray(comment.replies)) comment.replies = [];
+    const reply: ServerCommentReply = {
+      id: `r-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      authorName: authUser.fullName,
+      authorHandle: `@${authUser.username}`,
+      authorInitials: authUser.initials,
+      isOfficial: authUser.isOfficial,
+      content,
+      mediaImage: safeImage,
+      createdAt: 'Just now',
+      likes: 0,
+      likedByUserIds: [],
+    };
+    comment.replies.push(reply);
+
+    const commentAuthor = store.users.find(
+      (u) => normalizeHandle(u.username) === normalizeHandle(comment.authorHandle)
+    );
+    if (commentAuthor && commentAuthor.id !== authUser.id) {
+      addNotification({
+        recipientId: commentAuthor.id,
+        type: 'comment',
+        title: `${authUser.fullName} replied to your comment`,
+        description: content ? content.slice(0, 90) : 'Attached an image in reply',
+        linkTo: `/post/${encodeURIComponent(post.id)}`,
+      });
+    }
+
+    persistStore(store);
+    const hydrated = hydratePostForUser(post, authUser);
+    res.status(201).json({ post: hydrated, reply });
+  });
+
+  app.post('/api/posts/:id/comments/:commentId/replies/:replyId/like', requireAuth, (req, res) => {
+    const authUser = (req as Request & { authUser: ServerUserRecord }).authUser;
+    const post = store.posts.find((p) => p.id === req.params.id);
+    if (!post) {
+      res.status(404).json({ error: 'Post not found.' });
+      return;
+    }
+    const comment = post.comments.find((c) => c.id === req.params.commentId);
+    if (!comment || !Array.isArray(comment.replies)) {
+      res.status(404).json({ error: 'Comment not found.' });
+      return;
+    }
+    const reply = comment.replies.find((r) => r.id === req.params.replyId);
+    if (!reply) {
+      res.status(404).json({ error: 'Reply not found.' });
+      return;
+    }
+    if (!Array.isArray(reply.likedByUserIds)) reply.likedByUserIds = [];
+    if (typeof reply.likes !== 'number') reply.likes = reply.likedByUserIds.length;
+
+    const alreadyLiked = reply.likedByUserIds.includes(authUser.id);
+    if (alreadyLiked) {
+      reply.likedByUserIds = reply.likedByUserIds.filter((id) => id !== authUser.id);
+      reply.likes = Math.max(0, reply.likes - 1);
+    } else {
+      reply.likedByUserIds.push(authUser.id);
+      reply.likes += 1;
+    }
+    persistStore(store);
+    res.json({ post: hydratePostForUser(post, authUser) });
   });
 
   // ---------------- PUBLIC USER PROFILES & FOLLOW GRAPH ----------------
@@ -1747,9 +2717,22 @@ async function startServer() {
             postAuthorName: p.authorName,
             postAuthorHandle: p.authorHandle,
             postExcerpt: p.content.slice(0, 110),
-            content: c.content,
+            content: c.content || '[Image comment]',
             createdAt: c.createdAt,
           });
+        }
+        for (const r of c.replies || []) {
+          if (normalizeHandle(r.authorHandle) === handle) {
+            replies.push({
+              id: r.id,
+              postId: p.id,
+              postAuthorName: c.authorName,
+              postAuthorHandle: c.authorHandle,
+              postExcerpt: c.content.slice(0, 110),
+              content: r.content || '[Image reply]',
+              createdAt: r.createdAt,
+            });
+          }
         }
       }
     }
@@ -1908,8 +2891,21 @@ async function startServer() {
       ? body.preferredContactMethod
       : 'Through my Syntonía account';
 
+    const reqCheck = validateTextRule('propertyRequestRequirements', additionalRequirements, {
+      overrideRequired: true,
+    });
     if (!preferredState || !preferredCity || !preferredArea) {
       res.status(400).json({ error: 'Preferred state, city/town, and area/neighbourhood are required.' });
+      return;
+    }
+    const minBudgetCheck = budgetMin > 0 ? validateNumberRule('budget', budgetMin, { customLabel: 'Minimum budget' }) : { valid: true };
+    const maxBudgetCheck = budgetMax > 0 ? validateNumberRule('budget', budgetMax, { customLabel: 'Maximum budget' }) : { valid: true };
+    if (!minBudgetCheck.valid) {
+      res.status(400).json({ error: minBudgetCheck.error });
+      return;
+    }
+    if (!maxBudgetCheck.valid) {
+      res.status(400).json({ error: maxBudgetCheck.error });
       return;
     }
     if (budgetMin <= 0 && budgetMax <= 0) {
@@ -1920,13 +2916,22 @@ async function startServer() {
       res.status(400).json({ error: 'Minimum budget cannot exceed maximum budget.' });
       return;
     }
-    if (!additionalRequirements) {
-      res.status(400).json({ error: 'Please describe the property and requirements you are looking for.' });
+    if (!reqCheck.valid) {
+      res.status(400).json({ error: reqCheck.error });
       return;
     }
-    if ((preferredContactMethod === 'Phone call' || preferredContactMethod === 'WhatsApp') && !requesterPhone) {
-      res.status(400).json({ error: 'Please provide a contact phone number for your selected contact method.' });
-      return;
+    if (preferredContactMethod === 'Phone call' || preferredContactMethod === 'WhatsApp') {
+      const phoneCheck = validatePhoneNumber(requesterPhone, true);
+      if (!phoneCheck.valid) {
+        res.status(400).json({ error: phoneCheck.error });
+        return;
+      }
+    }
+    if (body.specifications?.checkInDate && body.specifications?.checkOutDate) {
+      if (new Date(body.specifications.checkOutDate) <= new Date(body.specifications.checkInDate)) {
+        res.status(400).json({ error: 'Check-out date must be after check-in date.' });
+        return;
+      }
     }
 
     // Prevent rapid duplicate submissions within 45 seconds
@@ -2062,7 +3067,41 @@ async function startServer() {
   // ---------------- PARTNER APPLICATION & PARTNER SPACE ----------------
   app.post('/api/partner/apply', requireAuth, (req, res) => {
     const user = (req as Request & { authUser: ServerUserRecord }).authUser;
-    const role = (req.body?.role as PartnerRole) || 'Landlord';
+    const body = req.body || {};
+    const role = (body.role as PartnerRole) || 'Landlord';
+
+    if (body.fullName !== undefined) {
+      const nameCheck = validateFullName(String(body.fullName));
+      if (!nameCheck.valid) {
+        res.status(400).json({ error: nameCheck.error });
+        return;
+      }
+    }
+    if (body.email !== undefined) {
+      const emailCheck = validateEmail(String(body.email));
+      if (!emailCheck.valid) {
+        res.status(400).json({ error: emailCheck.error });
+        return;
+      }
+    }
+    if (body.phone !== undefined) {
+      const phoneCheck = validatePhoneNumber(String(body.phone), true);
+      if (!phoneCheck.valid) {
+        res.status(400).json({ error: phoneCheck.error });
+        return;
+      }
+    }
+    if (body.directRelationshipExplanation !== undefined) {
+      const relCheck = validateTextRule(
+        'partnerRelationshipExplanation',
+        String(body.directRelationshipExplanation)
+      );
+      if (!relCheck.valid) {
+        res.status(400).json({ error: relCheck.error });
+        return;
+      }
+    }
+
     user.partnerStatus = 'Pending Review';
     user.partnerRole = role;
     addNotification({
@@ -2095,19 +3134,49 @@ async function startServer() {
   app.post('/api/partner/listings', requireApprovedPartner, (req, res) => {
     const user = (req as Request & { authUser: ServerUserRecord }).authUser;
     const body = req.body || {};
-    const images = Array.isArray(body.images) ? body.images : [];
-    const imageCount = images.length || Number(body.selectedImagesCount || 0);
 
-    if (imageCount < 5 || imageCount > 10) {
+    const titleCheck = validateTextRule('propertyTitle', String(body.title || ''));
+    if (!titleCheck.valid) {
+      res.status(400).json({ error: titleCheck.error });
+      return;
+    }
+    const descCheck = validateTextRule('propertyDescription', String(body.description || ''));
+    if (!descCheck.valid) {
+      res.status(400).json({ error: descCheck.error });
+      return;
+    }
+    const neighCheck = validateTextRule('locationText', String(body.neighbourhood || ''));
+    if (!neighCheck.valid) {
+      res.status(400).json({ error: 'Enter a valid neighbourhood or estate name.' });
+      return;
+    }
+    const priceCheck = validateNumberRule('propertyPrice', body.priceNaira);
+    if (!priceCheck.valid || !priceCheck.value) {
+      res.status(400).json({ error: priceCheck.error });
+      return;
+    }
+    const bedroomsCheck = validateNumberRule('bedrooms', body.bedrooms ?? 1);
+    const bathroomsCheck = validateNumberRule('bathrooms', body.bathrooms ?? 1);
+    const toiletsCheck = validateNumberRule('toilets', body.toilets ?? 1);
+    const parkingCheck = validateNumberRule('parkingSpaces', body.parkingSpaces ?? 0);
+    if (!bedroomsCheck.valid || !bathroomsCheck.valid || !toiletsCheck.valid || !parkingCheck.valid) {
       res.status(400).json({
-        error: 'Syntonía requires between 5 and 10 property photographs per listing.',
+        error:
+          bedroomsCheck.error ||
+          bathroomsCheck.error ||
+          toiletsCheck.error ||
+          parkingCheck.error,
       });
       return;
     }
 
-    if (!String(body.title || '').trim() || !String(body.neighbourhood || '').trim() || !body.priceNaira) {
+    const rawImages = Array.isArray(body.images) ? body.images : [];
+    const safeImages = sanitizeListingImages(rawImages);
+    const minCount = VALIDATION_CONFIG.media.propertyImage.minCount ?? 5;
+    const maxCount = VALIDATION_CONFIG.media.propertyImage.maxCount;
+    if (safeImages.length < minCount || safeImages.length > maxCount) {
       res.status(400).json({
-        error: 'Property title, neighbourhood, and rental price are required.',
+        error: `Please upload between ${minCount} and ${maxCount} valid property photographs.`,
       });
       return;
     }
@@ -2116,35 +3185,28 @@ async function startServer() {
       id: `prop-partner-${Date.now()}`,
       referenceId: `SYN-${String(body.state || 'LAG').slice(0, 3).toUpperCase()}-${Math.floor(5000 + Math.random() * 4000)}`,
       ownerId: user.id,
-      title: String(body.title).trim(),
+      title: titleCheck.cleanedText || String(body.title).trim(),
       category: body.category || 'apartments',
-      propertyType: String(body.propertyType || 'Serviced Flat'),
-      description: String(body.description || 'Submitted via Syntonía Partner Space.').trim(),
+      propertyType: String(body.propertyType || 'Serviced Flat').slice(0, 60),
+      description: descCheck.cleanedText || String(body.description).trim(),
       state: String(body.state || 'Lagos'),
-      city: String(body.city || 'Lekki'),
-      neighbourhood: String(body.neighbourhood).trim(),
-      addressDescription: String(body.addressDescription || body.neighbourhood).trim(),
-      priceNaira: Number(body.priceNaira),
+      city: String(body.city || 'Lekki').slice(0, 80),
+      neighbourhood: neighCheck.cleanedText || String(body.neighbourhood).trim().slice(0, 80),
+      addressDescription: String(body.addressDescription || body.neighbourhood).trim().slice(0, 260),
+      priceNaira: priceCheck.value,
       duration: body.duration || 'per annum',
       availability: 'Available',
       verifiedBySyntonia: false,
-      bedrooms: Number(body.bedrooms || 0),
-      bathrooms: Number(body.bathrooms || 1),
-      toilets: Number(body.toilets || 1),
-      parkingSpaces: Number(body.parkingSpaces || 1),
+      bedrooms: bedroomsCheck.value ?? 0,
+      bathrooms: bathroomsCheck.value ?? 1,
+      toilets: toiletsCheck.value ?? 1,
+      parkingSpaces: parkingCheck.value ?? 0,
       furnishing: body.furnishing || 'Unfurnished',
-      electricityInfo: String(body.electricityInfo || 'Prepaid meter'),
-      waterSupply: String(body.waterSupply || 'Treated borehole'),
-      securityInfo: String(body.securityInfo || 'Gated estate security'),
-      facilities: Array.isArray(body.facilities) ? body.facilities : ['Prepaid Meter', 'Gated Access'],
-      images:
-        images.length > 0
-          ? images
-          : Array.from({ length: imageCount }, (_, idx) => ({
-              id: `sub-img-${Date.now()}-${idx}`,
-              url: '/src/assets/images/lagos_apartment_living_1796466980891.jpg',
-              caption: `Property photograph ${idx + 1}`,
-            })),
+      electricityInfo: String(body.electricityInfo || 'Prepaid meter').slice(0, 120),
+      waterSupply: String(body.waterSupply || 'Treated borehole').slice(0, 120),
+      securityInfo: String(body.securityInfo || 'Gated estate security').slice(0, 120),
+      facilities: Array.isArray(body.facilities) ? body.facilities.map((f: unknown) => String(f).slice(0, 50)).slice(0, 20) : ['Prepaid Meter', 'Gated Access'],
+      images: safeImages,
       createdAt: new Date().toISOString().slice(0, 10),
       partnerRoleLabel: user.partnerRole || 'Landlord',
       approvalStatus: 'Pending Admin Review',
@@ -2177,19 +3239,55 @@ async function startServer() {
     }
 
     const patch = req.body || {};
+    if (patch.title !== undefined) {
+      const titleCheck = validateTextRule('propertyTitle', String(patch.title));
+      if (!titleCheck.valid) {
+        res.status(400).json({ error: titleCheck.error });
+        return;
+      }
+    }
+    if (patch.description !== undefined) {
+      const descCheck = validateTextRule('propertyDescription', String(patch.description));
+      if (!descCheck.valid) {
+        res.status(400).json({ error: descCheck.error });
+        return;
+      }
+    }
+    if (patch.priceNaira !== undefined) {
+      const priceCheck = validateNumberRule('propertyPrice', patch.priceNaira);
+      if (!priceCheck.valid) {
+        res.status(400).json({ error: priceCheck.error });
+        return;
+      }
+    }
+    let nextImages = current.images;
+    if (Array.isArray(patch.images)) {
+      const sanitizedPatchImages = sanitizeListingImages(patch.images);
+      const minCount = VALIDATION_CONFIG.media.propertyImage.minCount ?? 5;
+      const maxCount = VALIDATION_CONFIG.media.propertyImage.maxCount;
+      if (sanitizedPatchImages.length < minCount || sanitizedPatchImages.length > maxCount) {
+        res.status(400).json({
+          error: `Please include between ${minCount} and ${maxCount} valid property photographs.`,
+        });
+        return;
+      }
+      nextImages = sanitizedPatchImages;
+    }
+
     const updated: ServerPropertyListing = {
       ...current,
-      title: patch.title !== undefined ? String(patch.title).trim() : current.title,
+      title: patch.title !== undefined ? String(patch.title).trim().slice(0, 180) : current.title,
       neighbourhood:
-        patch.neighbourhood !== undefined ? String(patch.neighbourhood).trim() : current.neighbourhood,
-      priceNaira: patch.priceNaira !== undefined ? Number(patch.priceNaira) : current.priceNaira,
+        patch.neighbourhood !== undefined ? String(patch.neighbourhood).trim().slice(0, 80) : current.neighbourhood,
+      priceNaira:
+        patch.priceNaira !== undefined ? Number(patch.priceNaira) : current.priceNaira,
       description:
-        patch.description !== undefined ? String(patch.description).trim() : current.description,
+        patch.description !== undefined ? String(patch.description).trim().slice(0, 3500) : current.description,
       availability: patch.availability || current.availability,
-      bedrooms: patch.bedrooms !== undefined ? Number(patch.bedrooms) : current.bedrooms,
-      bathrooms: patch.bathrooms !== undefined ? Number(patch.bathrooms) : current.bathrooms,
+      bedrooms: patch.bedrooms !== undefined ? Math.max(0, Number(patch.bedrooms)) : current.bedrooms,
+      bathrooms: patch.bathrooms !== undefined ? Math.max(0, Number(patch.bathrooms)) : current.bathrooms,
       furnishing: patch.furnishing || current.furnishing,
-      images: Array.isArray(patch.images) && patch.images.length >= 5 ? patch.images : current.images,
+      images: nextImages,
     };
 
     store.listings[index] = updated;
@@ -2296,16 +3394,33 @@ async function startServer() {
       const city = String(body.city || partner.city || 'Lekki').trim();
       const priceNaira = Number(body.priceNaira || 0);
       const description = String(body.description || '').trim();
-      const images = Array.isArray(body.images) ? body.images : [];
+      const images = sanitizeListingImages(body.images);
 
-      if (!propertyTitle || !neighbourhood || priceNaira <= 0 || !description) {
-        res.status(400).json({
-          error: 'Property title, neighbourhood, valid price, and description are required.',
-        });
+      const titleCheck = validateTextRule('propertyTitle', propertyTitle);
+      if (!titleCheck.valid) {
+        res.status(400).json({ error: titleCheck.error });
         return;
       }
-      if (images.length === 0) {
-        res.status(400).json({ error: 'Please include at least 1 property photograph.' });
+      const descCheck = validateTextRule('propertyDescription', description);
+      if (!descCheck.valid) {
+        res.status(400).json({ error: descCheck.error });
+        return;
+      }
+      if (!neighbourhood) {
+        res.status(400).json({ error: 'Neighbourhood is required.' });
+        return;
+      }
+      const priceCheck = validateNumberRule('propertyPrice', priceNaira);
+      if (!priceCheck.valid) {
+        res.status(400).json({ error: priceCheck.error });
+        return;
+      }
+      const minImages = VALIDATION_CONFIG.media.propertyImage.minCount ?? 5;
+      const maxImages = VALIDATION_CONFIG.media.propertyImage.maxCount;
+      if (images.length < minImages || images.length > maxImages) {
+        res.status(400).json({
+          error: `Please upload between ${minImages} and ${maxImages} valid property photographs.`,
+        });
         return;
       }
 
@@ -2350,6 +3465,77 @@ async function startServer() {
       response: responseEntry,
       message: 'Matching property submitted to Syntonía Administration.',
     });
+  });
+
+  // ---------------- ADVOCACY & ROOMMATES VALIDATED ENDPOINTS ----------------
+  app.post('/api/advocacy/complaints', requireAuth, (req, res) => {
+    const authUser = (req as Request & { authUser: ServerUserRecord }).authUser;
+    const body = req.body || {};
+    const propCheck = validateTextRule('propertyReference', String(body.propertyReference || ''));
+    if (!propCheck.valid) {
+      res.status(400).json({ error: propCheck.error });
+      return;
+    }
+    const descCheck = validateTextRule('complaintDescription', String(body.description || ''));
+    if (!descCheck.valid) {
+      res.status(400).json({ error: descCheck.error });
+      return;
+    }
+    if (!String(body.dateOccurred || '').trim()) {
+      res.status(400).json({ error: 'Select the date the issue occurred.' });
+      return;
+    }
+    const attachments = Array.isArray(body.attachments)
+      ? body.attachments.slice(0, VALIDATION_CONFIG.media.advocacyEvidence.maxCount)
+      : [];
+
+    res.status(201).json({
+      ok: true,
+      complaint: {
+        id: `comp-${Date.now()}`,
+        referenceId: `SYN-ADV-${Math.floor(1000 + Math.random() * 9000)}`,
+        userId: authUser.id,
+        category: String(body.category || 'Unresolved Maintenance'),
+        propertyReference: propCheck.cleanedText,
+        description: descCheck.cleanedText,
+        dateOccurred: String(body.dateOccurred),
+        attachments,
+      },
+    });
+  });
+
+  app.post('/api/roommates', requireAuth, (req, res) => {
+    const body = req.body || {};
+    const ageCheck = validateNumberRule('roommateAge', body.age);
+    if (!ageCheck.valid) {
+      res.status(400).json({ error: ageCheck.error });
+      return;
+    }
+    const minBudget = validateNumberRule('budget', body.budgetMinNaira, { customLabel: 'Minimum budget' });
+    const maxBudget = validateNumberRule('budget', body.budgetMaxNaira, { customLabel: 'Maximum budget' });
+    if (!minBudget.valid) {
+      res.status(400).json({ error: minBudget.error });
+      return;
+    }
+    if (!maxBudget.valid) {
+      res.status(400).json({ error: maxBudget.error });
+      return;
+    }
+    if ((minBudget.value ?? 0) > (maxBudget.value ?? 0)) {
+      res.status(400).json({ error: 'Minimum budget cannot exceed maximum budget.' });
+      return;
+    }
+    const sharingCheck = validateNumberRule('sharingCount', body.sharingCount ?? 1);
+    if (!sharingCheck.valid) {
+      res.status(400).json({ error: sharingCheck.error });
+      return;
+    }
+    const bioCheck = validateTextRule('roommateDescription', String(body.bio || ''));
+    if (!bioCheck.valid) {
+      res.status(400).json({ error: bioCheck.error });
+      return;
+    }
+    res.status(201).json({ ok: true });
   });
 
   // ---------------- ADMIN DASHBOARD ----------------

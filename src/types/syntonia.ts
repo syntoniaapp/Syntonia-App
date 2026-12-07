@@ -57,6 +57,19 @@ export type CommunityCategory =
   | 'News & Gists'
   | 'Housing';
 
+export interface CommentReply {
+  id: string;
+  authorName: string;
+  authorHandle: string;
+  authorInitials: string;
+  isOfficial?: boolean;
+  content: string;
+  mediaImage?: string;
+  createdAt: string;
+  likes: number;
+  isLiked?: boolean;
+}
+
 export interface PostComment {
   id: string;
   authorName: string;
@@ -64,7 +77,11 @@ export interface PostComment {
   authorInitials: string;
   isOfficial?: boolean;
   content: string;
+  mediaImage?: string;
   createdAt: string;
+  likes?: number;
+  isLiked?: boolean;
+  replies?: CommentReply[];
 }
 
 export interface SocialPost {
@@ -86,6 +103,9 @@ export interface SocialPost {
   mediaCaption?: string;
   mediaVideoUrl?: string;
   mediaVideoName?: string;
+  mediaVideoThumbnail?: string;
+  mediaVideoDurationSec?: number;
+  mediaVideoMimeType?: string;
   hasVideoPlaceholder?: boolean;
   videoDuration?: string;
   createdAt: string;
@@ -108,6 +128,7 @@ export interface ScheduledPost {
   mediaImages?: string[];
   mediaVideoUrl?: string;
   mediaVideoName?: string;
+  mediaVideoThumbnail?: string;
   scheduledFor: string;
 }
 
@@ -166,6 +187,9 @@ export interface SuggestedAccount {
   pulse: number;
   isOfficial?: boolean;
   isFollowing?: boolean;
+  categoryLabel?: string;
+  interests?: string[];
+  avatarUrl?: string;
 }
 
 export interface PulseHistoryEntry {
@@ -227,6 +251,9 @@ export interface AdvocacyAttachment {
   name: string;
   kind: 'image' | 'video' | 'document';
   previewUrl?: string;
+  thumbnailUrl?: string;
+  mimeType?: string;
+  sizeBytes?: number;
 }
 
 export interface AdvocacyComplaint {
@@ -324,6 +351,10 @@ export interface AppNotification {
   linkTo: string;
 }
 
+export type OnboardingStep = 'username' | 'avatar' | 'interests' | 'community' | 'completed';
+
+export type AuthProviderType = 'email' | 'google';
+
 export interface UserProfileData {
   id?: string;
   fullName: string;
@@ -342,6 +373,11 @@ export interface UserProfileData {
   promoCodeUsed: string;
   accountType?: AccountType;
   isOfficial?: boolean;
+  avatarUrl?: string;
+  interests?: string[];
+  onboardingCompleted?: boolean;
+  onboardingStep?: OnboardingStep;
+  authProvider?: AuthProviderType;
 }
 
 export interface PublicUserSummary {

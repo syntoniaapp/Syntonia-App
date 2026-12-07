@@ -5,6 +5,7 @@ import {
   Clock,
   Hash,
   Image as ImageIcon,
+  Loader2,
   Send,
   Smile,
   Trash2,
@@ -13,6 +14,12 @@ import {
 } from 'lucide-react';
 import { useSyntonia } from '../../context/SyntoniaContext';
 import { SocialPost } from '../../types/syntonia';
+import { VALIDATION_CONFIG } from '../../config/validationConfig';
+import { validateTextRule } from '../../utils/validation';
+import {
+  processAndUploadImage,
+  processAndUploadVideo,
+} from '../../services/mediaService';
 import {
   CollapsePanel,
   FormFeedbackBanner,
@@ -90,6 +97,11 @@ export const HomePostComposer: React.FC = () => {
   const [imageNames, setImageNames] = useState<string[]>([]);
   const [videoPreviewUrl, setVideoPreviewUrl] = useState<string | null>(null);
   const [videoName, setVideoName] = useState<string>('');
+  const [videoThumbnail, setVideoThumbnail] = useState<string | undefined>(undefined);
+  const [videoDurationSec, setVideoDurationSec] = useState<number | undefined>(undefined);
+  const [videoDurationLabel, setVideoDurationLabel] = useState<string | undefined>(undefined);
+  const [uploadingMedia, setUploadingMedia] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
 
   const [showHashtagPicker, setShowHashtagPicker] = useState(false);
   const [customHashtagInput, setCustomHashtagInput] = useState('');
@@ -137,44 +149,80 @@ export const HomePostComposer: React.FC = () => {
     });
   };
 
-  const handleImageSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []).slice(0, 4);
+  const handleImageSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const maxImages = VALIDATION_CONFIG.media.socialImage.maxCount;
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
     if (files.length === 0) return;
+
+    const remaining = maxImages - imagePreviews.length;
+    if (remaining <= 0) {
+      setErrorMessage(`You can attach up to ${maxImages} images per post.`);
+      return;
+    }
+
     setErrorMessage(null);
     setVideoPreviewUrl(null);
     setVideoName('');
+    setVideoThumbnail(undefined);
+    setVideoDurationSec(undefined);
+    setVideoDurationLabel(undefined);
 
-    Promise.all(
-      files.map(
-        (file) =>
-          new Promise<{ url: string; name: string }>((resolve) => {
-            const reader = new FileReader();
-            reader.onload = () =>
-              resolve({
-                url: typeof reader.result === 'string' ? reader.result : '',
-                name: file.name,
-              });
-            reader.readAsDataURL(file);
-          })
-      )
-    ).then((loaded) => {
-      const valid = loaded.filter((item) => item.url);
-      setImagePreviews((prev) => [...prev, ...valid.map((v) => v.url)].slice(0, 4));
-      setImageNames((prev) => [...prev, ...valid.map((v) => v.name)].slice(0, 4));
-    });
-    e.target.value = '';
+    const toUpload = files.slice(0, remaining);
+    if (files.length > remaining) {
+      setErrorMessage(`Only ${maxImages} images can be attached to a post.`);
+    }
+
+    setUploadingMedia(true);
+    setUploadProgress(5);
+    const uploadedUrls: string[] = [];
+    const uploadedNames: string[] = [];
+
+    for (let i = 0; i < toUpload.length; i += 1) {
+      const file = toUpload[i];
+      try {
+        const res = await processAndUploadImage(file, 'social-image', (pct) => {
+          const base = (i / toUpload.length) * 100;
+          setUploadProgress(Math.min(100, Math.round(base + pct / toUpload.length)));
+        });
+        uploadedUrls.push(res.url);
+        uploadedNames.push(file.name);
+      } catch (err: any) {
+        setErrorMessage(err?.message || `Could not upload ${file.name}.`);
+      }
+    }
+
+    if (uploadedUrls.length > 0) {
+      setImagePreviews((prev) => [...prev, ...uploadedUrls].slice(0, maxImages));
+      setImageNames((prev) => [...prev, ...uploadedNames].slice(0, maxImages));
+    }
+    setUploadingMedia(false);
+    setUploadProgress(0);
   };
 
-  const handleVideoSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleVideoSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setErrorMessage(null);
-    const objectUrl = URL.createObjectURL(file);
-    setVideoPreviewUrl(objectUrl);
-    setVideoName(file.name);
     setImagePreviews([]);
     setImageNames([]);
-    e.target.value = '';
+    setUploadingMedia(true);
+    setUploadProgress(5);
+
+    try {
+      const uploaded = await processAndUploadVideo(file, setUploadProgress);
+      setVideoPreviewUrl(uploaded.url);
+      setVideoName(uploaded.fileName);
+      setVideoThumbnail(uploaded.thumbnailDataUrl || undefined);
+      setVideoDurationSec(uploaded.durationSec);
+      setVideoDurationLabel(uploaded.durationLabel);
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Unable to upload selected video.');
+    } finally {
+      setUploadingMedia(false);
+      setUploadProgress(0);
+    }
   };
 
   const handleAddCustomHashtag = () => {
@@ -190,6 +238,9 @@ export const HomePostComposer: React.FC = () => {
     setImageNames([]);
     setVideoPreviewUrl(null);
     setVideoName('');
+    setVideoThumbnail(undefined);
+    setVideoDurationSec(undefined);
+    setVideoDurationLabel(undefined);
   };
 
   const extractHashtags = (text: string): string[] => {
@@ -200,17 +251,19 @@ export const HomePostComposer: React.FC = () => {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (uploadingMedia) return;
     setErrorMessage(null);
     setFeedback(null);
 
-    const trimmed = content.trim();
-    if (!trimmed && imagePreviews.length === 0 && !videoPreviewUrl) {
-      setErrorMessage('Write a message or attach an image or video before posting.');
+    const postCheck = validateTextRule('socialPost', content);
+    if (!postCheck.valid) {
+      setErrorMessage(postCheck.error || 'Write at least 10 words before posting.');
       return;
     }
 
-    const hashtags = extractHashtags(trimmed);
-    const category = inferCategoryFromText(trimmed, hashtags);
+    const cleanedContent = postCheck.cleanedText || content.trim();
+    const hashtags = extractHashtags(cleanedContent);
+    const category = inferCategoryFromText(cleanedContent, hashtags);
 
     if (showScheduler && scheduledFor) {
       const targetTime = new Date(scheduledFor).getTime();
@@ -220,13 +273,16 @@ export const HomePostComposer: React.FC = () => {
       }
 
       schedulePost({
-        content: trimmed || (imagePreviews.length > 0 ? 'Shared photos.' : 'Shared a video.'),
+        content: cleanedContent,
         category,
         hashtags,
         mediaImage: imagePreviews.length === 1 ? imagePreviews[0] : undefined,
         mediaImages: imagePreviews.length > 1 ? imagePreviews : undefined,
         mediaVideoUrl: videoPreviewUrl || undefined,
         mediaVideoName: videoName || undefined,
+        mediaVideoThumbnail: videoThumbnail,
+        mediaVideoDurationSec: videoDurationSec,
+        videoDuration: videoDurationLabel,
         scheduledFor,
       });
 
@@ -242,13 +298,16 @@ export const HomePostComposer: React.FC = () => {
       setShowScheduler(false);
     } else {
       createPost({
-        content: trimmed || (imagePreviews.length > 0 ? 'Shared photos.' : 'Shared a video.'),
+        content: cleanedContent,
         category,
         hashtags,
         mediaImage: imagePreviews.length === 1 ? imagePreviews[0] : undefined,
         mediaImages: imagePreviews.length > 1 ? imagePreviews : undefined,
         mediaVideoUrl: videoPreviewUrl || undefined,
         mediaVideoName: videoName || undefined,
+        mediaVideoThumbnail: videoThumbnail,
+        mediaVideoDurationSec: videoDurationSec,
+        videoDuration: videoDurationLabel,
       });
       setFeedback('Your post is now live in the Community Feed below.');
     }
@@ -260,7 +319,7 @@ export const HomePostComposer: React.FC = () => {
     setTimeout(() => setFeedback(null), 4000);
   };
 
-  const canSubmit = Boolean(content.trim() || imagePreviews.length > 0 || videoPreviewUrl);
+  const canSubmit = !uploadingMedia && Boolean(content.trim() || imagePreviews.length > 0 || videoPreviewUrl);
 
   return (
     <section aria-labelledby="create-post-heading" className="space-y-3">
@@ -288,11 +347,32 @@ export const HomePostComposer: React.FC = () => {
               ref={textareaRef}
               rows={3}
               value={content}
-              onChange={(e) => setContent(e.target.value)}
+              onChange={(e) => {
+                setContent(e.target.value);
+                if (errorMessage) setErrorMessage(null);
+              }}
               placeholder="What's happening?"
               aria-label="Create a Post"
               className="w-full p-3 rounded-xl bg-[#F6F7FB] border border-slate-200 focus:bg-white focus:border-[#0509F9] focus:outline-none text-sm sm:text-[15px] text-slate-900 placeholder:text-slate-400 resize-y min-h-[96px]"
             />
+
+            {uploadingMedia && (
+              <div className="rounded-xl border border-slate-200 bg-[#F6F7FB] px-3 py-2">
+                <div className="flex items-center justify-between text-xs font-semibold text-[#0B1238]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0509F9]" />
+                    Uploading media...
+                  </span>
+                  <span>{uploadProgress}%</span>
+                </div>
+                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                  <div
+                    className="h-full rounded-full bg-[#0509F9] transition-all duration-150"
+                    style={{ width: `${uploadProgress}%` }}
+                  />
+                </div>
+              </div>
+            )}
 
             {/* Media Preview (Images or Video) */}
             <CollapsePanel isOpen={Boolean(imagePreviews.length > 0 || videoPreviewUrl)}>
@@ -330,7 +410,9 @@ export const HomePostComposer: React.FC = () => {
                 {videoPreviewUrl && (
                   <video
                     src={videoPreviewUrl}
+                    poster={videoThumbnail}
                     controls
+                    playsInline
                     className="w-full max-h-72 bg-black"
                   />
                 )}
@@ -454,16 +536,16 @@ export const HomePostComposer: React.FC = () => {
             <input
               ref={imageInputRef}
               type="file"
-              accept="image/*"
+              accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
               multiple
-              onChange={handleImageSelect}
+              onChange={(e) => void handleImageSelect(e)}
               className="hidden"
             />
             <input
               ref={videoInputRef}
               type="file"
-              accept="video/*"
-              onChange={handleVideoSelect}
+              accept=".mp4,.webm,video/mp4,video/webm"
+              onChange={(e) => void handleVideoSelect(e)}
               className="hidden"
             />
 

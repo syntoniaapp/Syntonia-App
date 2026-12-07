@@ -3,19 +3,28 @@ import { MessageSquare, Send } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useSyntonia } from '../context/SyntoniaContext';
 import { EASE_SMOOTH, SPRING_TACTILE } from '../components/common/MotionPrimitives';
+import { FieldError } from '../components/common/ValidationMessage';
+import { validateTextRule } from '../utils/validation';
 
 export const MessagesPage: React.FC = () => {
   const { conversations, sendMessage } = useSyntonia();
   const [selectedId, setSelectedId] = useState<string>(conversations[0]?.id || '');
   const [draft, setDraft] = useState('');
+  const [draftError, setDraftError] = useState<string>('');
 
   const activeThread =
     conversations.find((c) => c.id === selectedId) || conversations[0] || null;
 
   const handleSend = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeThread || !draft.trim()) return;
-    sendMessage(activeThread.id, draft);
+    if (!activeThread) return;
+    const check = validateTextRule('chatMessage', draft);
+    if (!check.valid) {
+      setDraftError(check.error || 'Enter a message to send.');
+      return;
+    }
+    setDraftError('');
+    sendMessage(activeThread.id, check.cleanedText || draft.trim());
     setDraft('');
   };
 
@@ -143,24 +152,30 @@ export const MessagesPage: React.FC = () => {
 
               <form
                 onSubmit={handleSend}
-                className="bg-white p-3.5 border-t border-slate-200 flex items-center gap-2.5"
+                className="bg-white p-3.5 border-t border-slate-200"
               >
-                <input
-                  type="text"
-                  value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
-                  placeholder={`Message ${activeThread.participantName}...`}
-                  className="flex-1 h-10 px-3.5 rounded-xl bg-[#F6F7FB] border border-slate-200 focus:bg-white focus:border-[#0509F9] focus:outline-none text-sm"
-                />
-                <motion.button
-                  type="submit"
-                  whileTap={{ scale: 0.95 }}
-                  transition={SPRING_TACTILE}
-                  className="h-10 px-4 rounded-xl bg-[#0509F9] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#0407d4] transition-colors cursor-pointer"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  <span>Send</span>
-                </motion.button>
+                <div className="flex items-center gap-2.5">
+                  <input
+                    type="text"
+                    value={draft}
+                    onChange={(e) => {
+                      setDraft(e.target.value);
+                      if (draftError) setDraftError('');
+                    }}
+                    placeholder={`Message ${activeThread.participantName}...`}
+                    className="flex-1 h-10 px-3.5 rounded-xl bg-[#F6F7FB] border border-slate-200 focus:bg-white focus:border-[#0509F9] focus:outline-none text-sm"
+                  />
+                  <motion.button
+                    type="submit"
+                    whileTap={{ scale: 0.95 }}
+                    transition={SPRING_TACTILE}
+                    className="h-10 px-4 rounded-xl bg-[#0509F9] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#0407d4] transition-colors cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>Send</span>
+                  </motion.button>
+                </div>
+                <FieldError message={draftError} />
               </form>
             </>
           ) : (
