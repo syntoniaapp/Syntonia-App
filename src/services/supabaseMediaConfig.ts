@@ -1,4 +1,5 @@
 import { MediaKindKey, VALIDATION_CONFIG } from '../config/validationConfig.ts';
+import { isSupabaseConfigured } from '../lib/supabase.ts';
 
 export interface SupabaseBucketPolicy {
   bucket: string;
@@ -51,9 +52,7 @@ export const SUPABASE_MEDIA_BUCKETS: Record<string, SupabaseBucketPolicy> = {
 };
 
 export function isSupabaseMediaConfigured(): boolean {
-  const url = String(import.meta.env.VITE_SUPABASE_URL || '').trim();
-  const anonKey = String(import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
-  return Boolean(url && anonKey);
+  return isSupabaseConfigured();
 }
 
 export function getBucketForMediaKind(kind: MediaKindKey): SupabaseBucketPolicy {

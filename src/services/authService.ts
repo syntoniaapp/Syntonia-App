@@ -7,6 +7,7 @@ import {
   validatePassword,
   validatePhoneNumber,
 } from '../utils/validation';
+import { isSupabaseConfigured } from '../lib/supabase';
 
 export interface AuthSignUpInput {
   firstName: string;
@@ -47,9 +48,7 @@ export interface AuthActionResult {
 }
 
 export function isSupabaseAuthConfigured(): boolean {
-  const url = String(import.meta.env.VITE_SUPABASE_URL || '').trim();
-  const anonKey = String(import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
-  return Boolean(url && anonKey);
+  return isSupabaseConfigured();
 }
 
 export function resolvePostAuthDestination(user?: Partial<UserProfileData> | null): string {
@@ -286,7 +285,7 @@ export async function initiateGoogleOAuth(): Promise<AuthActionResult> {
   return {
     ok: false,
     pendingBackend: true,
-    info: 'Supabase Google OAuth client awaits @supabase/supabase-js provider initialization.',
+    info: 'Supabase client is configured. Live Google OAuth sign-in will activate once the database profile schema and Google OAuth provider flow are connected.',
   };
 }
 
@@ -312,6 +311,6 @@ export async function submitPasswordReset(email: string): Promise<AuthActionResu
   return {
     ok: false,
     pendingBackend: true,
-    info: 'Supabase Auth client integration awaits @supabase/supabase-js connection.',
+    info: 'Supabase client is configured. Live password recovery emails will activate once Supabase Auth user accounts and database sync are enabled.',
   };
 }
