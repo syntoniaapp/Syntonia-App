@@ -1,6 +1,6 @@
 -- =============================================================================
 -- MIGRATION 0003: Social Community, Posts, Comments, Engagement, Trends & Opportunities
--- Status: PROPOSAL ONLY — Do not execute until reviewed and approved.
+-- Status: AUTHORITATIVE — Execute step 3 of 8 in supabase/migrations/
 -- =============================================================================
 
 -- 1. Social Posts (supports text, <=4 images, video, scheduled posts, moderation status)
@@ -65,7 +65,7 @@ create trigger trg_social_posts_updated_at
   before update on public.social_posts
   for each row execute function public.set_updated_at();
 
--- Prevent authors from overriding moderation flags or cached engagement counters
+-- Prevent authors from forging engagement counters, moderation flags, or published state
 create or replace function public.guard_social_post_protected_fields()
 returns trigger
 language plpgsql
@@ -73,12 +73,26 @@ set search_path = public
 as $$
 begin
   if current_user not in ('postgres', 'supabase_admin') and not public.is_admin() then
-    new.author_id := old.author_id;
-    new.moderation_status := old.moderation_status;
-    new.likes_count := old.likes_count;
-    new.reposts_count := old.reposts_count;
-    new.shares_count := old.shares_count;
-    new.comments_count := old.comments_count;
+    if tg_op = 'INSERT' then
+      new.moderation_status := 'active';
+      new.likes_count := 0;
+      new.reposts_count := 0;
+      new.shares_count := 0;
+      new.comments_count := 0;
+      if new.scheduled_for is not null and new.scheduled_for > now() then
+        new.is_published := false;
+      end if;
+    elsif tg_op = 'UPDATE' then
+      new.author_id := old.author_id;
+      new.moderation_status := old.moderation_status;
+      new.likes_count := old.likes_count;
+      new.reposts_count := old.reposts_count;
+      new.shares_count := old.shares_count;
+      new.comments_count := old.comments_count;
+      if new.scheduled_for is not null and new.scheduled_for > now() and old.is_published = false then
+        new.is_published := false;
+      end if;
+    end if;
   end if;
   return new;
 end;
@@ -86,7 +100,7 @@ $$;
 
 drop trigger if exists trg_guard_social_post_protected_fields on public.social_posts;
 create trigger trg_guard_social_post_protected_fields
-  before update on public.social_posts
+  before insert or update on public.social_posts
   for each row execute function public.guard_social_post_protected_fields();
 
 -- 2. Normalized Hashtags Catalog (maintained automatically via trigger)
@@ -218,6 +232,10 @@ begin
       if v_parent_status = 'removed' then
         raise exception 'Cannot reply to a removed comment';
       end if;
+    end if;
+    if current_user not in ('postgres', 'supabase_admin') and not public.is_admin() then
+      new.moderation_status := 'active';
+      new.likes_count := 0;
     end if;
   elsif tg_op = 'UPDATE' then
     if current_user not in ('postgres', 'supabase_admin') and not public.is_admin() then
@@ -754,3 +772,27 @@ end;
 $$;
 
 revoke all on function public.expire_elapsed_ad_campaigns() from public, anon, authenticated;
+
+-- Scheduled / internal helper to publish due scheduled social posts
+create or replace function public.publish_due_scheduled_posts()
+returns integer
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_count integer := 0;
+begin
+  update public.social_posts
+  set is_published = true
+  where is_published = false
+    and moderation_status = 'active'
+    and scheduled_for is not null
+    and scheduled_for <= now();
+
+  get diagnostics v_count = row_count;
+  return v_count;
+end;
+$$;
+
+revoke all on function public.publish_due_scheduled_posts() from public, anon, authenticated;

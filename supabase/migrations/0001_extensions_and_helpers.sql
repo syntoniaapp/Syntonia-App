@@ -1,6 +1,6 @@
 -- =============================================================================
 -- MIGRATION 0001: Extensions & Core Helper Functions
--- Status: PROPOSAL ONLY — Do not execute until reviewed and approved.
+-- Status: AUTHORITATIVE — Execute step 1 of 8 in supabase/migrations/
 -- =============================================================================
 
 create extension if not exists "pgcrypto";

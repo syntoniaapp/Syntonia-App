@@ -1,4 +1,11 @@
-import { OnboardingStep, UserProfileData } from '../types/syntonia';
+import {
+  AccountType,
+  AuthProviderType,
+  OnboardingStep,
+  PartnerRole,
+  PartnerVerificationStatus,
+  UserProfileData,
+} from '../types/syntonia';
 import { calculateAgeFromDob } from '../utils/format';
 import { VALIDATION_CONFIG } from '../config/validationConfig';
 import {
@@ -7,7 +14,7 @@ import {
   validatePassword,
   validatePhoneNumber,
 } from '../utils/validation';
-import { isSupabaseConfigured } from '../lib/supabase';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
 
 export interface AuthSignUpInput {
   firstName: string;
@@ -36,9 +43,14 @@ export interface AuthLoginInput {
   password: string;
 }
 
+export type HydratedUserProfile = UserProfileData & {
+  partnerStatus?: PartnerVerificationStatus;
+  partnerRole?: PartnerRole | null;
+};
+
 export interface AuthActionResult {
   ok: boolean;
-  user?: UserProfileData;
+  user?: HydratedUserProfile;
   destination?: string;
   requiresVerification?: boolean;
   pendingBackend?: boolean;
@@ -48,7 +60,7 @@ export interface AuthActionResult {
 }
 
 export function isSupabaseAuthConfigured(): boolean {
-  return isSupabaseConfigured();
+  return isSupabaseConfigured() && Boolean(supabase);
 }
 
 export function resolvePostAuthDestination(user?: Partial<UserProfileData> | null): string {
@@ -56,10 +68,13 @@ export function resolvePostAuthDestination(user?: Partial<UserProfileData> | nul
     return '/';
   }
   const step: OnboardingStep =
+    user.onboardingStep === 'dob' ||
     user.onboardingStep === 'avatar' ||
     user.onboardingStep === 'interests' ||
     user.onboardingStep === 'community'
       ? user.onboardingStep
+      : user.ageVerified === false
+      ? 'dob'
       : 'username';
   return `/onboarding/${step}`;
 }
@@ -158,13 +173,238 @@ export function validateResetEmail(emailRaw: string): string | null {
 }
 
 /**
- * Registers an ordinary member account and launches the 4-step onboarding journey.
- * Uses the local preview server session until Supabase Auth is connected.
+ * Loads the active Supabase session user's profile, private email/phone,
+ * selected interests, and partner verification status without ever querying PII for others.
+ */
+export async function fetchCurrentSupabaseUser(): Promise<{
+  user: HydratedUserProfile | null;
+  lockedError?: string;
+}> {
+  if (!isSupabaseAuthConfigured() || !supabase) {
+    return { user: null };
+  }
+
+  const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
+  const authUser = sessionData.session?.user;
+  if (sessionErr || !authUser) {
+    return { user: null };
+  }
+
+  // Reconcile expired temporary suspensions safely server-side
+  try {
+    await supabase.rpc('refresh_my_suspension_status');
+  } catch {
+    // Non-blocking if RPC hasn't been deployed yet
+  }
+
+  const { data: profile, error: profileErr } = await supabase
+    .from('profiles')
+    .select(
+      'id, full_name, username, bio, state, city, avatar_url, account_type, account_status, status_reason, suspended_until, is_official, age_verified, pulse_score, followers_count, following_count, roommate_search_active, show_liked_posts_publicly, onboarding_step, onboarding_completed, auth_provider, joined_date'
+    )
+    .eq('id', authUser.id)
+    .maybeSingle();
+
+  if (profileErr || !profile) {
+    return { user: null };
+  }
+
+  if (profile.account_status === 'banned') {
+    await supabase.auth.signOut().catch(() => {});
+    return {
+      user: null,
+      lockedError:
+        profile.status_reason ||
+        'This Syntonía account has been permanently suspended for policy violations.',
+    };
+  }
+
+  if (
+    profile.account_status === 'suspended' &&
+    profile.suspended_until &&
+    new Date(profile.suspended_until).getTime() > Date.now()
+  ) {
+    const untilLabel = new Date(profile.suspended_until).toLocaleDateString();
+    await supabase.auth.signOut().catch(() => {});
+    return {
+      user: null,
+      lockedError: `Your account is temporarily suspended until ${untilLabel}.${
+        profile.status_reason ? ` Reason: ${profile.status_reason}` : ''
+      }`,
+    };
+  }
+
+  const [{ data: priv }, { data: partnerApp }, { data: interestRows }] = await Promise.all([
+    supabase
+      .from('user_private_details')
+      .select('email, phone, promo_code_used')
+      .eq('user_id', authUser.id)
+      .maybeSingle(),
+    supabase
+      .from('partner_applications')
+      .select('status, partner_role')
+      .eq('user_id', authUser.id)
+      .maybeSingle(),
+    supabase
+      .from('user_interests')
+      .select('topic_id, interest_topics(label)')
+      .eq('user_id', authUser.id),
+  ]);
+
+  const interests: string[] = [];
+  if (Array.isArray(interestRows)) {
+    for (const row of interestRows as Array<{
+      topic_id: string;
+      interest_topics?: { label?: string } | Array<{ label?: string }> | null;
+    }>) {
+      const topicObj = Array.isArray(row.interest_topics)
+        ? row.interest_topics[0]
+        : row.interest_topics;
+      if (topicObj?.label) {
+        interests.push(topicObj.label);
+      }
+    }
+  }
+
+  const validSteps: OnboardingStep[] = [
+    'dob',
+    'username',
+    'avatar',
+    'interests',
+    'community',
+    'completed',
+  ];
+  const stepValue = validSteps.includes(profile.onboarding_step as OnboardingStep)
+    ? (profile.onboarding_step as OnboardingStep)
+    : profile.age_verified === false
+    ? 'dob'
+    : 'username';
+
+  const hydrated: HydratedUserProfile = {
+    id: profile.id,
+    fullName: profile.full_name || 'Syntonía Member',
+    username: profile.username || '',
+    email: priv?.email || authUser.email || '',
+    phone: priv?.phone || '',
+    bio: profile.bio || '',
+    state: profile.state || 'Lagos',
+    city: profile.city || '',
+    joinedDate: profile.joined_date
+      ? new Date(profile.joined_date).toLocaleDateString('en-US', {
+          month: 'long',
+          year: 'numeric',
+        })
+      : 'December 2026',
+    pulseScore: Math.round(Number(profile.pulse_score ?? 100)),
+    followersCount: Number(profile.followers_count ?? 0),
+    followingCount: Number(profile.following_count ?? 0),
+    roommateSearchActive: Boolean(profile.roommate_search_active),
+    showLikedPostsPublicly: Boolean(profile.show_liked_posts_publicly),
+    promoCodeUsed: priv?.promo_code_used || 'NONE',
+    accountType: (profile.account_type as AccountType) || 'tenant',
+    isOfficial: Boolean(profile.is_official),
+    avatarUrl: profile.avatar_url || undefined,
+    interests,
+    ageVerified: Boolean(profile.age_verified),
+    onboardingCompleted: Boolean(profile.onboarding_completed),
+    onboardingStep: stepValue,
+    authProvider: (profile.auth_provider as AuthProviderType) || 'email',
+    partnerStatus: (partnerApp?.status as PartnerVerificationStatus) || 'Not Applied',
+    partnerRole: (partnerApp?.partner_role as PartnerRole) || null,
+  };
+
+  return { user: hydrated };
+}
+
+export async function signOutSupabase(): Promise<void> {
+  if (isSupabaseAuthConfigured() && supabase) {
+    await supabase.auth.signOut().catch(() => {});
+  }
+}
+
+/**
+ * Registers an ordinary member account and launches onboarding.
+ * Uses Supabase Auth when configured, or falls back cleanly to local preview mode.
  */
 export async function submitSignUp(input: AuthSignUpInput): Promise<AuthActionResult> {
   const validationError = validateSignUpFields(input);
   if (validationError) {
     return { ok: false, error: validationError };
+  }
+
+  if (isSupabaseAuthConfigured() && supabase) {
+    try {
+      const email = input.email.trim().toLowerCase();
+      const firstName = input.firstName.trim();
+      const lastName = input.lastName.trim();
+      const fullName = `${firstName} ${lastName}`.trim();
+      const redirectTo =
+        typeof window !== 'undefined' ? `${window.location.origin}/onboarding` : undefined;
+
+      const { data, error } = await supabase.auth.signUp({
+        email,
+        password: input.password,
+        options: {
+          emailRedirectTo: redirectTo,
+          data: {
+            first_name: firstName,
+            last_name: lastName,
+            full_name: fullName,
+            phone: input.phone.trim(),
+            dob: input.dob,
+          },
+        },
+      });
+
+      if (error) {
+        const msg = error.message.toLowerCase();
+        if (msg.includes('already') || msg.includes('exists') || msg.includes('registered')) {
+          return {
+            ok: false,
+            error: 'An account with this email address already exists. Log in instead.',
+          };
+        }
+        return { ok: false, error: error.message };
+      }
+
+      // Supabase returns empty identities when email already exists and confirmation is enabled
+      if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+        return {
+          ok: false,
+          error: 'An account with this email address already exists. Log in instead.',
+        };
+      }
+
+      if (!data.session) {
+        return {
+          ok: true,
+          requiresVerification: true,
+          info: 'Account created! Check your email inbox to verify your email address before signing in.',
+        };
+      }
+
+      const hydrated = await fetchCurrentSupabaseUser();
+      if (hydrated.lockedError) {
+        return { ok: false, error: hydrated.lockedError };
+      }
+      if (!hydrated.user) {
+        return {
+          ok: false,
+          error: 'Your account was created, but profile initialization is incomplete. Try logging in.',
+        };
+      }
+
+      return {
+        ok: true,
+        user: hydrated.user,
+        destination: resolvePostAuthDestination(hydrated.user),
+      };
+    } catch {
+      return {
+        ok: false,
+        error: 'Unable to reach Syntonía authentication service. Please try again.',
+      };
+    }
   }
 
   try {
@@ -196,7 +436,7 @@ export async function submitSignUp(input: AuthSignUpInput): Promise<AuthActionRe
       ok: true,
       user: data.user as UserProfileData,
       destination: resolvePostAuthDestination(data.user),
-      pendingCloudSync: !isSupabaseAuthConfigured(),
+      pendingCloudSync: true,
     };
   } catch {
     return {
@@ -207,13 +447,67 @@ export async function submitSignUp(input: AuthSignUpInput): Promise<AuthActionRe
 }
 
 /**
- * Authenticates returning accounts by email or phone number and returns them
- * either to their unfinished onboarding step or directly to Home.
+ * Authenticates returning accounts and routes them either to their unfinished
+ * onboarding step or directly to Home.
  */
 export async function submitLogin(input: AuthLoginInput): Promise<AuthActionResult> {
   const validationError = validateLoginFields(input);
   if (validationError) {
     return { ok: false, error: validationError };
+  }
+
+  if (isSupabaseAuthConfigured() && supabase) {
+    const rawId = input.identifier.trim();
+    const emailCheck = validateEmail(rawId);
+    if (!emailCheck.valid) {
+      return {
+        ok: false,
+        error: 'Sign in with your registered email address.',
+      };
+    }
+
+    try {
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email: rawId.toLowerCase(),
+        password: input.password,
+      });
+
+      if (error || !data.session) {
+        const msg = (error?.message || '').toLowerCase();
+        if (msg.includes('confirm')) {
+          return {
+            ok: false,
+            error: 'Please confirm your email address via the verification link before logging in.',
+          };
+        }
+        return {
+          ok: false,
+          error: 'Invalid email address or password. Please check your credentials and try again.',
+        };
+      }
+
+      const hydrated = await fetchCurrentSupabaseUser();
+      if (hydrated.lockedError) {
+        return { ok: false, error: hydrated.lockedError };
+      }
+      if (!hydrated.user) {
+        return {
+          ok: false,
+          error: 'Account profile could not be loaded. Contact Syntonía Support.',
+        };
+      }
+
+      return {
+        ok: true,
+        user: hydrated.user,
+        destination: resolvePostAuthDestination(hydrated.user),
+      };
+    } catch {
+      return {
+        ok: false,
+        error: 'Unable to reach Syntonía authentication service. Please try again.',
+      };
+    }
   }
 
   try {
@@ -233,7 +527,7 @@ export async function submitLogin(input: AuthLoginInput): Promise<AuthActionResu
         ok: true,
         user: data.user as UserProfileData,
         destination: resolvePostAuthDestination(data.user),
-        pendingCloudSync: !isSupabaseAuthConfigured(),
+        pendingCloudSync: true,
       };
     }
 
@@ -244,17 +538,10 @@ export async function submitLogin(input: AuthLoginInput): Promise<AuthActionResu
       };
     }
 
-    if (!isSupabaseAuthConfigured()) {
-      return {
-        ok: false,
-        pendingBackend: true,
-        info: 'No preview account matched those credentials, and live Supabase Auth is not connected yet. Create a new account or select a Preview Demo account below.',
-      };
-    }
-
     return {
       ok: false,
-      error: data?.error || 'No Syntonía account matches those credentials.',
+      pendingBackend: true,
+      info: 'No preview account matched those credentials, and live Supabase Auth is not connected yet. Create a new account or select a Preview Demo account below.',
     };
   } catch {
     return {
@@ -265,32 +552,40 @@ export async function submitLogin(input: AuthLoginInput): Promise<AuthActionResu
 }
 
 /**
- * Prepared Supabase Google OAuth entry point.
- * Checks Supabase configuration upfront and never simulates a fake Google login.
- *
- * When Supabase Auth is connected:
- * 1. Calls `supabase.auth.signInWithOAuth({ provider: 'google', options: { redirectTo } })`
- * 2. On callback, checks whether an existing Syntonía account already owns the email (no duplicates)
- * 3. Routes returning onboarded users to '/' and new/incomplete users to '/onboarding/:step'
+ * Initiates Google OAuth via Supabase Auth when configured, or explains preview mode limitation.
  */
 export async function initiateGoogleOAuth(): Promise<AuthActionResult> {
-  if (!isSupabaseAuthConfigured()) {
+  if (!isSupabaseAuthConfigured() || !supabase) {
     return {
       ok: false,
       pendingBackend: true,
-      info: 'Continue with Google requires Supabase Auth & Google OAuth configuration. Once Supabase is connected, Google sign-up will verify email uniqueness and take new users straight into the 4-step onboarding flow (and returning users directly to Home).',
+      info: 'Continue with Google requires Supabase Auth & Google OAuth configuration. Once Supabase is connected, Google sign-up verifies 18+ eligibility and routes new users into onboarding (and returning users directly to Home).',
     };
   }
 
-  return {
-    ok: false,
-    pendingBackend: true,
-    info: 'Supabase client is configured. Live Google OAuth sign-in will activate once the database profile schema and Google OAuth provider flow are connected.',
-  };
+  try {
+    const redirectTo =
+      typeof window !== 'undefined' ? `${window.location.origin}/onboarding` : undefined;
+    const { error } = await supabase.auth.signInWithOAuth({
+      provider: 'google',
+      options: {
+        redirectTo,
+      },
+    });
+    if (error) {
+      return { ok: false, error: error.message };
+    }
+    return { ok: true };
+  } catch {
+    return {
+      ok: false,
+      error: 'Unable to start Google sign-in right now. Please try again.',
+    };
+  }
 }
 
 /**
- * Supabase-ready password recovery handler.
+ * Sends a Supabase password recovery link when configured, or simulates validation feedback in preview.
  */
 export async function submitPasswordReset(email: string): Promise<AuthActionResult> {
   const validationError = validateResetEmail(email);
@@ -298,9 +593,7 @@ export async function submitPasswordReset(email: string): Promise<AuthActionResu
     return { ok: false, error: validationError };
   }
 
-  await new Promise((resolve) => setTimeout(resolve, 220));
-
-  if (!isSupabaseAuthConfigured()) {
+  if (!isSupabaseAuthConfigured() || !supabase) {
     return {
       ok: false,
       pendingBackend: true,
@@ -308,9 +601,23 @@ export async function submitPasswordReset(email: string): Promise<AuthActionResu
     };
   }
 
-  return {
-    ok: false,
-    pendingBackend: true,
-    info: 'Supabase client is configured. Live password recovery emails will activate once Supabase Auth user accounts and database sync are enabled.',
-  };
+  try {
+    const redirectTo =
+      typeof window !== 'undefined' ? `${window.location.origin}/auth/login` : undefined;
+    const { error } = await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase(), {
+      redirectTo,
+    });
+    if (error) {
+      return { ok: false, error: error.message };
+    }
+    return {
+      ok: true,
+      info: `If a Syntonía account exists for ${email.trim().toLowerCase()}, a password recovery link has been sent.`,
+    };
+  } catch {
+    return {
+      ok: false,
+      error: 'Unable to send password recovery email right now. Please try again.',
+    };
+  }
 }

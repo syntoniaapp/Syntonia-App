@@ -625,14 +625,16 @@ export const PartnerPage: React.FC = () => {
         </div>
       )}
 
-      {/* State 2: Pending Administrative Review */}
-      {partnerStatus === 'Pending Review' && (
+      {/* State 2: Pending Administrative Review or Under Verification */}
+      {(partnerStatus === 'Pending Review' || partnerStatus === 'Under Verification') && (
         <section className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 max-w-2xl space-y-4">
           <div className="w-12 h-12 rounded-2xl bg-amber-50 text-amber-700 flex items-center justify-center">
             <Clock className="w-6 h-6" />
           </div>
           <h2 className="font-display font-bold text-xl text-slate-900">
-            Partner Application Pending Administrative Review
+            {partnerStatus === 'Under Verification'
+              ? 'Partner Verification In Progress'
+              : 'Partner Application Pending Administrative Review'}
           </h2>
           <p className="text-sm text-slate-600 leading-relaxed">
             Your application as a <strong>{partnerRole || 'Property Partner'}</strong> has entered our verification queue. Property submission privileges remain locked until an authorised Syntonía administrator verifies your documents and telephone number.
@@ -640,6 +642,28 @@ export const PartnerPage: React.FC = () => {
           <p className="text-xs text-slate-500">
             Switch to <strong>Approved</strong> in the Demo Verification State Preview above to explore the full Partner Workspace.
           </p>
+        </section>
+      )}
+
+      {/* State 2B: Rejected Application */}
+      {partnerStatus === 'Rejected' && (
+        <section className="bg-white border border-rose-200 rounded-2xl p-6 sm:p-8 max-w-2xl space-y-4">
+          <div className="w-12 h-12 rounded-2xl bg-rose-50 text-rose-700 flex items-center justify-center">
+            <AlertTriangle className="w-6 h-6" />
+          </div>
+          <h2 className="font-display font-bold text-xl text-slate-900">
+            Partner Application Needs Corrections
+          </h2>
+          <p className="text-sm text-slate-600 leading-relaxed">
+            Your previous partner verification submission was declined. Review your direct relationship details and identification documents before resubmitting.
+          </p>
+          <button
+            type="button"
+            onClick={() => void setDemoPartnerStatus('Not Applied', partnerRole || 'Landlord')}
+            className="px-4 py-2 rounded-full bg-[#0509F9] text-white text-xs font-semibold hover:bg-[#0407d4] cursor-pointer"
+          >
+            Update &amp; Resubmit Application
+          </button>
         </section>
       )}
 

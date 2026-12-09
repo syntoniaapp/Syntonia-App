@@ -1,6 +1,6 @@
 -- =============================================================================
 -- MIGRATION 0006: Tenant Advocacy, Non-Monetary Pulse System, Notifications & Admin
--- Status: PROPOSAL ONLY — Do not execute until reviewed and approved.
+-- Status: AUTHORITATIVE — Execute step 6 of 8 in supabase/migrations/
 -- =============================================================================
 
 -- 1. Tenant Advocacy Complaints & Case Management Logs
@@ -78,6 +78,62 @@ alter table public.conversations
 create index if not exists idx_conversations_complaint
   on public.conversations (complaint_id)
   where complaint_id is not null;
+
+-- Prevent reporters from spoofing officer assignment or initial complaint status
+create or replace function public.guard_advocacy_complaint_insert()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+begin
+  if current_user not in ('postgres', 'supabase_admin') and not public.is_admin() then
+    new.status := 'Submitted';
+    new.assigned_officer_id := null;
+    new.assigned_officer_label := 'Syntonía Advocacy Desk';
+    new.estimated_response := '24-48 business hours';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_guard_advocacy_complaint_insert on public.advocacy_complaints;
+create trigger trg_guard_advocacy_complaint_insert
+  before insert on public.advocacy_complaints
+  for each row execute function public.guard_advocacy_complaint_insert();
+
+-- Automatically log complaint creation in action logs and notify admin queue
+create or replace function public.handle_advocacy_complaint_created()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  insert into public.advocacy_action_logs (
+    complaint_id, actor_id, actor_label, status_snapshot, note, is_internal_note
+  ) values (
+    new.id, new.user_id, 'Syntonía Advocacy Desk', 'Submitted',
+    'Complaint recorded in Syntonía Advocacy queue.', false
+  );
+
+  insert into public.notifications (
+    recipient_id, actor_id, target_role, type, title, description, link_to, metadata
+  ) values (
+    null, new.user_id, 'admin', 'complaint',
+    'New Advocacy Complaint ' || new.reference_id,
+    new.category || ' · ' || new.property_reference,
+    '/admin',
+    jsonb_build_object('complaint_id', new.id, 'reference_id', new.reference_id, 'category', new.category)
+  );
+
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_handle_advocacy_complaint_created on public.advocacy_complaints;
+create trigger trg_handle_advocacy_complaint_created
+  after insert on public.advocacy_complaints
+  for each row execute function public.handle_advocacy_complaint_created();
 
 -- =============================================================================
 -- 2. Non-Monetary Pulse Reputation System
@@ -704,9 +760,11 @@ begin
   end loop;
 
   if coalesce(array_length(v_partner_ids, 1), 0) > 0 then
+    perform set_config('syntonia.internal_trigger', '1', true);
     update public.property_requests
     set notified_partner_ids = v_partner_ids
     where id = new.id;
+    perform set_config('syntonia.internal_trigger', '0', true);
   end if;
 
   return new;
@@ -811,6 +869,194 @@ drop trigger if exists trg_notify_admins_featured_ads on public.featured_space_a
 create trigger trg_notify_admins_featured_ads
   after insert or update on public.featured_space_ads
   for each row execute function public.notify_admins_on_ad_submission();
+
+-- Notify members on follows, post likes, comments/replies, and reposts (never self-notify)
+create or replace function public.notify_on_social_interaction()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_actor_name text;
+  v_post_author uuid;
+  v_parent_author uuid;
+begin
+  if tg_table_name = 'user_follows' then
+    select full_name into v_actor_name from public.profiles where id = new.follower_id;
+    insert into public.notifications (
+      recipient_id, actor_id, target_role, type, title, description, link_to, metadata
+    ) values (
+      new.following_id, new.follower_id, 'user', 'follower',
+      coalesce(v_actor_name, 'A Syntonía member') || ' followed you',
+      'View their profile or follow back in your community network.',
+      '/notifications',
+      jsonb_build_object('follower_id', new.follower_id)
+    );
+
+  elsif tg_table_name = 'post_likes' then
+    select author_id into v_post_author from public.social_posts where id = new.post_id;
+    if v_post_author is not null and v_post_author <> new.user_id then
+      select full_name into v_actor_name from public.profiles where id = new.user_id;
+      insert into public.notifications (
+        recipient_id, actor_id, target_role, type, title, description, link_to, metadata
+      ) values (
+        v_post_author, new.user_id, 'user', 'like',
+        coalesce(v_actor_name, 'Someone') || ' liked your post',
+        'Your community post received new positive engagement.',
+        '/post/' || new.post_id::text,
+        jsonb_build_object('post_id', new.post_id)
+      );
+    end if;
+
+  elsif tg_table_name = 'post_reposts' then
+    select author_id into v_post_author from public.social_posts where id = new.post_id;
+    if v_post_author is not null and v_post_author <> new.user_id then
+      select full_name into v_actor_name from public.profiles where id = new.user_id;
+      insert into public.notifications (
+        recipient_id, actor_id, target_role, type, title, description, link_to, metadata
+      ) values (
+        v_post_author, new.user_id, 'user', 'repost',
+        coalesce(v_actor_name, 'Someone') || ' reposted your post',
+        'Your post was shared with their followers.',
+        '/post/' || new.post_id::text,
+        jsonb_build_object('post_id', new.post_id)
+      );
+    end if;
+
+  elsif tg_table_name = 'post_comments' then
+    select author_id into v_post_author from public.social_posts where id = new.post_id;
+    select full_name into v_actor_name from public.profiles where id = new.author_id;
+
+    if v_post_author is not null and v_post_author <> new.author_id then
+      insert into public.notifications (
+        recipient_id, actor_id, target_role, type, title, description, link_to, metadata
+      ) values (
+        v_post_author, new.author_id, 'user', 'comment',
+        coalesce(v_actor_name, 'Someone') || ' commented on your post',
+        left(new.content, 160),
+        '/post/' || new.post_id::text,
+        jsonb_build_object('post_id', new.post_id, 'comment_id', new.id)
+      );
+    end if;
+
+    if new.parent_comment_id is not null then
+      select author_id into v_parent_author from public.post_comments where id = new.parent_comment_id;
+      if v_parent_author is not null and v_parent_author <> new.author_id and v_parent_author is distinct from v_post_author then
+        insert into public.notifications (
+          recipient_id, actor_id, target_role, type, title, description, link_to, metadata
+        ) values (
+          v_parent_author, new.author_id, 'user', 'comment',
+          coalesce(v_actor_name, 'Someone') || ' replied to your comment',
+          left(new.content, 160),
+          '/post/' || new.post_id::text,
+          jsonb_build_object('post_id', new.post_id, 'comment_id', new.id)
+        );
+      end if;
+    end if;
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_notify_user_follows on public.user_follows;
+create trigger trg_notify_user_follows
+  after insert on public.user_follows
+  for each row execute function public.notify_on_social_interaction();
+
+drop trigger if exists trg_notify_post_likes on public.post_likes;
+create trigger trg_notify_post_likes
+  after insert on public.post_likes
+  for each row execute function public.notify_on_social_interaction();
+
+drop trigger if exists trg_notify_post_reposts on public.post_reposts;
+create trigger trg_notify_post_reposts
+  after insert on public.post_reposts
+  for each row execute function public.notify_on_social_interaction();
+
+drop trigger if exists trg_notify_post_comments on public.post_comments;
+create trigger trg_notify_post_comments
+  after insert on public.post_comments
+  for each row execute function public.notify_on_social_interaction();
+
+-- Notify target or sender on Roommate interest & responses
+create or replace function public.notify_on_roommate_interest()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_target_user uuid;
+  v_sender_name text;
+  v_target_name text;
+begin
+  select user_id into v_target_user from public.roommate_profiles where id = new.roommate_profile_id;
+  if v_target_user is null then
+    return new;
+  end if;
+
+  if tg_op = 'INSERT' and new.status = 'sent' then
+    select full_name into v_sender_name from public.profiles where id = new.sender_id;
+    insert into public.notifications (
+      recipient_id, actor_id, target_role, type, title, description, link_to, metadata
+    ) values (
+      v_target_user, new.sender_id, 'user', 'roommate',
+      'New Roommate Match Interest',
+      coalesce(v_sender_name, 'A Syntonía member') || ' expressed interest in connecting as a roommate.',
+      '/roommates',
+      jsonb_build_object('roommate_profile_id', new.roommate_profile_id, 'sender_id', new.sender_id)
+    );
+  elsif tg_op = 'UPDATE' and new.status is distinct from old.status and new.status in ('accepted', 'declined') then
+    select full_name into v_target_name from public.profiles where id = v_target_user;
+    insert into public.notifications (
+      recipient_id, actor_id, target_role, type, title, description, link_to, metadata
+    ) values (
+      new.sender_id, v_target_user, 'user', 'roommate',
+      'Roommate Interest ' || initcap(new.status),
+      coalesce(v_target_name, 'Member') || ' ' || new.status || ' your roommate match request.',
+      '/roommates',
+      jsonb_build_object('roommate_profile_id', new.roommate_profile_id, 'status', new.status)
+    );
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_notify_roommate_interest on public.roommate_interests;
+create trigger trg_notify_roommate_interest
+  after insert or update of status on public.roommate_interests
+  for each row execute function public.notify_on_roommate_interest();
+
+-- Notify Admins when a partner submits a new Property Listing for approval
+create or replace function public.notify_admins_on_listing_submitted()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if new.approval_status = 'Pending Admin Review' then
+    insert into public.notifications (
+      recipient_id, actor_id, target_role, type, title, description, link_to, metadata
+    ) values (
+      null, new.partner_id, 'admin', 'property',
+      'New Property Listing Pending Review · ' || new.reference_id,
+      new.title || ' in ' || new.neighbourhood || ', ' || new.state || '.',
+      '/admin',
+      jsonb_build_object('listing_id', new.id, 'reference_id', new.reference_id)
+    );
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_notify_admins_listing_submitted on public.property_listings;
+create trigger trg_notify_admins_listing_submitted
+  after insert on public.property_listings
+  for each row execute function public.notify_admins_on_listing_submitted();
 
 -- 4. User Content & Safety Reports + Immutable Admin Audit Logs
 create table if not exists public.user_reports (

@@ -39,6 +39,12 @@ import {
   SuggestedAccount,
   UserProfileData,
 } from '../types/syntonia';
+import { supabase } from '../lib/supabase';
+import {
+  fetchCurrentSupabaseUser,
+  isSupabaseAuthConfigured,
+  signOutSupabase,
+} from '../services/authService';
 
 interface NewPostInput {
   content: string;
@@ -489,11 +495,28 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setIsInitialFeedLoading(false);
         setIsAuthInitialized(true);
       }
-    }, 1500);
+    }, 2000);
 
-    fetch('/api/auth/me', { credentials: 'include' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
+    const initSession = async () => {
+      try {
+        if (isSupabaseAuthConfigured()) {
+          const hydrated = await fetchCurrentSupabaseUser();
+          if (!active) return;
+          if (hydrated.user) {
+            applyServerUser(hydrated.user);
+            if (hydrated.user.partnerStatus === 'Approved') {
+              refreshPartnerSpaceListings();
+            }
+            refreshFollowHandles();
+            refreshNotifications();
+            fetchMyPropertyRequests();
+            await refreshHomeFeed().catch(() => {});
+            return;
+          }
+        }
+
+        const res = await fetch('/api/auth/me', { credentials: 'include' });
+        const data = res.ok ? await res.json() : null;
         if (!active) return;
         if (!data || data.authenticated !== true || !data.user) {
           setIsDemoAuthenticated(false);
@@ -506,21 +529,41 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         refreshFollowHandles();
         refreshNotifications();
         fetchMyPropertyRequests();
-        return refreshHomeFeed().catch(() => {});
-      })
-      .catch(() => {
+        await refreshHomeFeed().catch(() => {});
+      } catch {
         if (active) setIsDemoAuthenticated(false);
-      })
-      .finally(() => {
+      } finally {
         if (active) {
           setIsInitialFeedLoading(false);
           setIsAuthInitialized(true);
         }
+      }
+    };
+
+    void initSession();
+
+    let authSubscription: { unsubscribe: () => void } | null = null;
+    if (isSupabaseAuthConfigured() && supabase) {
+      const { data } = supabase.auth.onAuthStateChange(async (event, session) => {
+        if (!active) return;
+        if (event === 'SIGNED_OUT') {
+          setIsDemoAuthenticated(false);
+          return;
+        }
+        if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') && session) {
+          const hydrated = await fetchCurrentSupabaseUser();
+          if (active && hydrated.user) {
+            applyServerUser(hydrated.user);
+          }
+        }
       });
+      authSubscription = data.subscription;
+    }
 
     return () => {
       active = false;
       window.clearTimeout(fallbackTimer);
+      authSubscription?.unsubscribe();
     };
   }, [
     applyServerUser,
@@ -615,7 +658,10 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const logoutDemo = async () => {
     try {
-      await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+      await Promise.all([
+        signOutSupabase(),
+        fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }),
+      ]);
     } catch {
       // Clear local session state even if network fails
     }

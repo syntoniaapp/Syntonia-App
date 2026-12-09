@@ -1,6 +1,6 @@
 -- =============================================================================
 -- MIGRATION 0005: Roommates, Preferences, Matching & Private Messaging
--- Status: PROPOSAL ONLY — Do not execute until reviewed and approved.
+-- Status: AUTHORITATIVE — Execute step 5 of 8 in supabase/migrations/
 -- =============================================================================
 
 -- 1. Roommate Profiles & Lifestyle Preferences

@@ -1,6 +1,6 @@
 -- =============================================================================
 -- MIGRATION 0008: Supabase Storage Buckets & Access Policies
--- Status: PROPOSAL ONLY — Do not execute until reviewed and approved.
+-- Status: AUTHORITATIVE — Execute step 8 of 8 in supabase/migrations/
 -- =============================================================================
 
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
@@ -53,7 +53,8 @@ set
   file_size_limit = excluded.file_size_limit,
   allowed_mime_types = excluded.allowed_mime_types;
 
--- Helper: checks whether a storage object path in property-images is referenced by any Approved property listing
+-- Helper: checks whether a storage object path in property-images is referenced by any Approved listing
+-- Supports both JSON object entries ({ "id": ..., "url": ..., "storagePath": ... }) and plain URL/path strings
 create or replace function public.is_property_image_used_in_approved_listing(p_object_name text)
 returns boolean
 language sql
@@ -64,11 +65,17 @@ as $$
   select exists (
     select 1
     from public.property_listings pl,
-         jsonb_array_elements_text(pl.images) as img(val)
+         jsonb_array_elements(pl.images) as img(elem),
+         lateral (
+           values
+             (case when jsonb_typeof(img.elem) = 'string' then img.elem #>> '{}' else coalesce(img.elem ->> 'url', '') end),
+             (case when jsonb_typeof(img.elem) = 'object' then coalesce(img.elem ->> 'storagePath', '') else '' end)
+         ) as ref(val)
     where pl.approval_status = 'Approved'
+      and ref.val <> ''
       and (
-        split_part(img.val, '?', 1) = p_object_name
-        or split_part(split_part(img.val, '?', 1), '/property-images/', 2) = p_object_name
+        split_part(ref.val, '?', 1) = p_object_name
+        or split_part(split_part(ref.val, '?', 1), '/property-images/', 2) = p_object_name
       )
   );
 $$;
@@ -101,7 +108,8 @@ create policy "Private read access for advocacy and partner verification buckets
 create policy "Active users upload own avatars, social media, advocacy & partner docs"
   on storage.objects for insert
   with check (
-    auth.role() = 'authenticated'
+    auth.uid() is not null
+    and auth.role() = 'authenticated'
     and public.is_active_user()
     and bucket_id in ('avatars', 'social-media', 'social-videos', 'advocacy-evidence', 'partner-verification-docs')
     and array_length(storage.foldername(name), 1) >= 1
@@ -112,7 +120,8 @@ create policy "Active users upload own avatars, social media, advocacy & partner
 create policy "Only approved partners upload property images to own folder"
   on storage.objects for insert
   with check (
-    auth.role() = 'authenticated'
+    auth.uid() is not null
+    and auth.role() = 'authenticated'
     and bucket_id = 'property-images'
     and array_length(storage.foldername(name), 1) >= 1
     and (storage.foldername(name))[1] = auth.uid()::text
@@ -149,7 +158,8 @@ create policy "Active users update own avatars and ordinary social media only"
 create policy "Active users delete own avatars and social media"
   on storage.objects for delete
   using (
-    auth.role() = 'authenticated'
+    auth.uid() is not null
+    and auth.role() = 'authenticated'
     and public.is_active_user()
     and bucket_id in ('avatars', 'social-media', 'social-videos')
     and array_length(storage.foldername(name), 1) >= 1
@@ -160,7 +170,8 @@ create policy "Active users delete own avatars and social media"
 create policy "Approved partners delete unused property images only"
   on storage.objects for delete
   using (
-    auth.role() = 'authenticated'
+    auth.uid() is not null
+    and auth.role() = 'authenticated'
     and public.is_approved_partner()
     and bucket_id = 'property-images'
     and array_length(storage.foldername(name), 1) >= 1

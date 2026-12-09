@@ -1,6 +1,8 @@
 -- =============================================================================
 -- MIGRATION 0004: Property Marketplace, Requests & Partner Operations
--- Status: PROPOSAL ONLY — Do not execute until reviewed and approved.
+-- Status: AUTHORITATIVE — Execute step 4 of 8 in supabase/migrations/
+-- Monetary note: All prices, budgets, and rent amounts are stored as exact
+--   whole-unit BIGINT integers (no floating-point types).
 -- =============================================================================
 
 -- 1. Property Categories Lookup + Canonical Seed
@@ -181,7 +183,9 @@ language plpgsql
 set search_path = public
 as $$
 begin
-  if current_user not in ('postgres', 'supabase_admin') and not public.is_admin() then
+  if current_user not in ('postgres', 'supabase_admin')
+    and current_setting('syntonia.internal_trigger', true) <> '1'
+    and not public.is_admin() then
     if old.status in ('Fulfilled', 'Closed') then
       raise exception 'Completed or closed property requests cannot be modified';
     end if;
@@ -402,8 +406,8 @@ grant execute on function public.get_partner_open_property_requests() to authent
 -- 5. Partner Workspace Operational Tables (Enquiries, Rent Records, Maintenance)
 create table if not exists public.partner_enquiries (
   id uuid primary key default gen_random_uuid(),
-  partner_id uuid not null references public.profiles(id) on delete cascade,
-  property_id uuid not null references public.property_listings(id) on delete cascade,
+  partner_id uuid not null references public.profiles(id) on delete restrict,
+  property_id uuid not null references public.property_listings(id) on delete restrict,
   requester_id uuid references public.profiles(id) on delete set null,
   prospect_name text not null,
   channel text not null default 'Syntonía Official Desk',
@@ -492,10 +496,11 @@ grant execute on function public.submit_property_enquiry(uuid,text,text,date) to
 
 create table if not exists public.partner_rent_records (
   id uuid primary key default gen_random_uuid(),
-  partner_id uuid not null references public.profiles(id) on delete cascade,
-  property_id uuid not null references public.property_listings(id) on delete cascade,
+  partner_id uuid not null references public.profiles(id) on delete restrict,
+  property_id uuid not null references public.property_listings(id) on delete restrict,
   tenant_id uuid references public.profiles(id) on delete set null,
   tenant_name text not null,
+  -- Exact whole-unit Naira amount (100 kobo = 1 Naira; zero floating-point types)
   amount_naira bigint not null check (amount_naira >= 1000),
   due_date date not null,
   status text not null default 'Awaiting Remittance'
@@ -521,8 +526,8 @@ create trigger trg_partner_rent_records_updated_at
 
 create table if not exists public.partner_maintenance_items (
   id uuid primary key default gen_random_uuid(),
-  partner_id uuid not null references public.profiles(id) on delete cascade,
-  property_id uuid not null references public.property_listings(id) on delete cascade,
+  partner_id uuid not null references public.profiles(id) on delete restrict,
+  property_id uuid not null references public.property_listings(id) on delete restrict,
   reported_by_user_id uuid references public.profiles(id) on delete set null,
   reported_by_label text not null,
   issue text not null,

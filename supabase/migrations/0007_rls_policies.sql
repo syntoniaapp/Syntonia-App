@@ -1,6 +1,6 @@
 -- =============================================================================
--- MIGRATION 0007: Complete Row Level Security (RLS) Policies
--- Status: PROPOSAL ONLY — Do not execute until reviewed and approved.
+-- MIGRATION 0007: Complete Row Level Security (RLS) Policies & Privilege Hardening
+-- Status: AUTHORITATIVE — Execute step 7 of 8 in supabase/migrations/
 -- =============================================================================
 
 -- Enable RLS on all 42 application tables
@@ -613,8 +613,14 @@ create policy "Active participants send messages as themselves"
 
 create policy "Active senders edit or soft-delete own messages; admins moderate"
   on public.messages for update
-  using ((auth.uid() = sender_id and public.is_active_user()) or public.is_admin())
-  with check ((auth.uid() = sender_id and public.is_active_user()) or public.is_admin());
+  using (
+    (auth.uid() = sender_id and public.is_active_user() and public.is_conversation_participant(conversation_id))
+    or public.is_admin()
+  )
+  with check (
+    (auth.uid() = sender_id and public.is_active_user() and public.is_conversation_participant(conversation_id))
+    or public.is_admin()
+  );
 
 -- ---------------- E. ADVOCACY, PULSE, NOTIFICATIONS & ADMIN ----------------
 create policy "Complaints readable by owner or admin"
@@ -702,3 +708,45 @@ create policy "Only admins update report moderation status"
 create policy "Only admins read audit logs"
   on public.admin_audit_logs for select
   using (public.is_admin());
+
+-- =============================================================================
+-- DEFENSE-IN-DEPTH TABLE PRIVILEGE HARDENING (REVOKE / GRANT)
+-- =============================================================================
+-- Anonymous visitors may never INSERT/UPDATE/DELETE any public table directly
+-- (public ad enquiries & impressions use explicit validated SECURITY DEFINER RPCs).
+revoke insert, update, delete, truncate on all tables in schema public from anon;
+
+-- Strict append-only / server-calculated / lookup tables: forbid direct writes from authenticated too
+revoke insert, update, delete, truncate on
+  public.pulse_balances,
+  public.pulse_ledger,
+  public.admin_audit_logs,
+  public.hashtags,
+  public.post_hashtags,
+  public.ad_campaign_metrics,
+  public.property_categories
+from anon, authenticated;
+
+-- Tables where authenticated users (or admins via authenticated JWT) may never DELETE rows
+revoke delete on
+  public.profiles,
+  public.user_private_details,
+  public.partner_applications,
+  public.property_requests,
+  public.property_request_responses,
+  public.property_request_updates,
+  public.partner_rent_records,
+  public.conversations,
+  public.conversation_participants,
+  public.messages,
+  public.advocacy_complaints,
+  public.advocacy_action_logs,
+  public.user_reports
+from anon, authenticated;
+
+-- Tables where direct INSERT is handled strictly by auth/system triggers or RPCs
+revoke insert on
+  public.profiles,
+  public.user_private_details,
+  public.notifications
+from anon, authenticated;

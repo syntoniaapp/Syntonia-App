@@ -5,6 +5,7 @@ import {
   BadgeCheck,
   Briefcase,
   Building2,
+  Calendar,
   Camera,
   Check,
   CheckCircle2,
@@ -56,13 +57,45 @@ import {
   validateUsernameFormat,
 } from '../services/onboardingService';
 import { OnboardingStep } from '../types/syntonia';
+import { supabase } from '../lib/supabase';
+import { fetchCurrentSupabaseUser, isSupabaseAuthConfigured } from '../services/authService';
+import { uploadMediaWithProgress } from '../services/mediaService';
+import { calculateAgeFromDob } from '../utils/format';
+import { VALIDATION_CONFIG } from '../config/validationConfig';
 
-const STEP_ORDER: Exclude<OnboardingStep, 'completed'>[] = [
+const BASE_STEP_ORDER: Exclude<OnboardingStep, 'completed' | 'dob'>[] = [
   'username',
   'avatar',
   'interests',
   'community',
 ];
+
+const DOB_STEP_ORDER: Exclude<OnboardingStep, 'completed'>[] = [
+  'dob',
+  'username',
+  'avatar',
+  'interests',
+  'community',
+];
+
+async function hasActiveSupabaseSession(): Promise<string | null> {
+  if (!isSupabaseAuthConfigured() || !supabase) return null;
+  const { data } = await supabase.auth.getSession();
+  return data.session?.user?.id || null;
+}
+
+function dataUrlToBlob(dataUrl: string): Blob {
+  const [header, base64] = dataUrl.split(',');
+  const mimeMatch = header?.match(/data:([^;]+)/);
+  const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+  const binary = atob(base64 || '');
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
+}
 
 function renderInterestIcon(iconKey: OnboardingInterestTopic['iconKey'], selected: boolean) {
   const cls = `w-4 h-4 shrink-0 ${selected ? 'text-[#0509F9]' : 'text-slate-600'}`;
@@ -116,9 +149,18 @@ export const OnboardingPage: React.FC = () => {
     logoutDemo,
   } = useSyntonia();
 
-  const currentStep = STEP_ORDER.includes(step as Exclude<OnboardingStep, 'completed'>)
+  const needsDobGate = user.ageVerified === false || user.onboardingStep === 'dob' || step === 'dob';
+  const activeStepOrder: Exclude<OnboardingStep, 'completed'>[] = needsDobGate
+    ? DOB_STEP_ORDER
+    : BASE_STEP_ORDER;
+
+  const currentStep = activeStepOrder.includes(step as Exclude<OnboardingStep, 'completed'>)
     ? (step as Exclude<OnboardingStep, 'completed'>)
     : null;
+
+  // Step 0 (OAuth / unverified): DOB state
+  const [dobInput, setDobInput] = useState('');
+  const [dobSaving, setDobSaving] = useState(false);
 
   // Step 1: Username state
   const [usernameInput, setUsernameInput] = useState(user.username || '');
@@ -292,10 +334,17 @@ export const OnboardingPage: React.FC = () => {
 
   if (!currentStep) {
     const fallbackStep =
-      user.onboardingStep && user.onboardingStep !== 'completed' ? user.onboardingStep : 'username';
+      user.onboardingStep && user.onboardingStep !== 'completed'
+        ? user.onboardingStep
+        : user.ageVerified === false
+        ? 'dob'
+        : 'username';
     return <Navigate to={`/onboarding/${fallbackStep}`} replace />;
   }
 
+  if (currentStep !== 'dob' && user.ageVerified === false) {
+    return <Navigate to="/onboarding/dob" replace />;
+  }
   if (currentStep === 'avatar' && !user.username) {
     return <Navigate to="/onboarding/username" replace />;
   }
@@ -315,11 +364,59 @@ export const OnboardingPage: React.FC = () => {
     return <Navigate to="/onboarding/interests" replace />;
   }
 
-  const stepIndex = STEP_ORDER.indexOf(currentStep);
+  const stepIndex = activeStepOrder.indexOf(currentStep);
 
   const handleBack = () => {
     if (stepIndex > 0) {
-      navigate(`/onboarding/${STEP_ORDER[stepIndex - 1]}`);
+      navigate(`/onboarding/${activeStepOrder[stepIndex - 1]}`);
+    }
+  };
+
+  // Step 0 (OAuth): Age Verification Submit
+  const handleDobContinue = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (dobSaving) return;
+    setStepError(null);
+
+    const age = calculateAgeFromDob(dobInput);
+    if (age === null) {
+      setStepError('Enter a valid date of birth.');
+      return;
+    }
+    if (age < VALIDATION_CONFIG.account.minAgeYears) {
+      setStepError(
+        `You must be at least ${VALIDATION_CONFIG.account.minAgeYears} years old to use Syntonía.`
+      );
+      return;
+    }
+
+    setDobSaving(true);
+    try {
+      const uid = await hasActiveSupabaseSession();
+      if (uid && supabase) {
+        const { error } = await supabase.rpc('verify_user_age', { p_dob: dobInput });
+        if (error) {
+          setStepError(error.message || 'Unable to verify your age.');
+          return;
+        }
+        const hydrated = await fetchCurrentSupabaseUser();
+        if (hydrated.user) {
+          await syncAuthUser(hydrated.user);
+        }
+        navigate('/onboarding/username');
+        return;
+      }
+
+      await syncAuthUser({
+        ...user,
+        ageVerified: true,
+        onboardingStep: 'username',
+      });
+      navigate('/onboarding/username');
+    } catch {
+      setStepError('Unable to verify your date of birth right now. Please try again.');
+    } finally {
+      setDobSaving(false);
     }
   };
 
@@ -349,7 +446,35 @@ export const OnboardingPage: React.FC = () => {
         return;
       }
 
-      const nextStep: OnboardingStep = user.avatarUrl ? 'avatar' : 'avatar';
+      const nextStep: OnboardingStep = 'avatar';
+      const uid = await hasActiveSupabaseSession();
+      if (uid && supabase) {
+        const { error } = await supabase
+          .from('profiles')
+          .update({
+            username: check.normalized,
+            onboarding_step: nextStep,
+          })
+          .eq('id', uid);
+
+        if (error) {
+          const lower = error.message.toLowerCase();
+          setStepError(
+            lower.includes('unique') || lower.includes('duplicate')
+              ? `@${check.normalized} was just claimed. Try another username.`
+              : error.message
+          );
+          return;
+        }
+
+        const hydrated = await fetchCurrentSupabaseUser();
+        if (hydrated.user) {
+          await syncAuthUser(hydrated.user);
+        }
+        navigate('/onboarding/avatar');
+        return;
+      }
+
       const res = await fetch('/api/auth/onboarding', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -449,6 +574,37 @@ export const OnboardingPage: React.FC = () => {
         offsetY,
         zoom
       );
+
+      const uid = await hasActiveSupabaseSession();
+      if (uid && supabase) {
+        const blob = dataUrlToBlob(croppedDataUrl);
+        const uploaded = await uploadMediaWithProgress(
+          blob,
+          'profile-avatar.jpg',
+          blob.type || 'image/jpeg',
+          'avatar-image'
+        );
+
+        const { error } = await supabase
+          .from('profiles')
+          .update({
+            avatar_url: uploaded.url,
+            onboarding_step: 'interests',
+          })
+          .eq('id', uid);
+
+        if (error) {
+          setStepError(error.message || 'Unable to save your profile picture.');
+          return;
+        }
+        const hydrated = await fetchCurrentSupabaseUser();
+        if (hydrated.user) {
+          await syncAuthUser(hydrated.user);
+        }
+        navigate('/onboarding/interests');
+        return;
+      }
+
       const res = await fetch('/api/auth/onboarding', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -491,6 +647,47 @@ export const OnboardingPage: React.FC = () => {
     setStepError(null);
     setInterestsSaving(true);
     try {
+      const uid = await hasActiveSupabaseSession();
+      if (uid && supabase) {
+        const labelToTopicId = new Map(
+          ONBOARDING_INTEREST_TOPICS.map((t) => [t.label.toLowerCase(), t.id])
+        );
+        const topicIds = Array.from(
+          new Set(
+            selectedInterests
+              .map((label) => labelToTopicId.get(label.toLowerCase()))
+              .filter((id): id is string => Boolean(id))
+          )
+        );
+
+        await supabase.from('user_interests').delete().eq('user_id', uid);
+        if (topicIds.length > 0) {
+          const { error: insErr } = await supabase
+            .from('user_interests')
+            .insert(topicIds.map((topicId) => ({ user_id: uid, topic_id: topicId })));
+          if (insErr) {
+            setStepError(insErr.message || 'Unable to save your selected interests.');
+            return;
+          }
+        }
+
+        const { error: profErr } = await supabase
+          .from('profiles')
+          .update({ onboarding_step: 'community' })
+          .eq('id', uid);
+        if (profErr) {
+          setStepError(profErr.message || 'Unable to advance onboarding.');
+          return;
+        }
+
+        const hydrated = await fetchCurrentSupabaseUser();
+        if (hydrated.user) {
+          await syncAuthUser(hydrated.user);
+        }
+        navigate('/onboarding/community');
+        return;
+      }
+
       const res = await fetch('/api/auth/onboarding', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -529,6 +726,51 @@ export const OnboardingPage: React.FC = () => {
     setStepError(null);
     setCommunitySaving(true);
     try {
+      const uid = await hasActiveSupabaseSession();
+      if (uid && supabase) {
+        const cleanHandles = selectedHandles
+          .map((h) => h.replace(/^@+/, '').toLowerCase())
+          .filter(Boolean);
+
+        if (cleanHandles.length > 0) {
+          const { data: targets } = await supabase
+            .from('profiles')
+            .select('id, username')
+            .in('username', cleanHandles);
+
+          if (Array.isArray(targets) && targets.length > 0) {
+            const followRows = targets
+              .filter((t) => t.id && t.id !== uid)
+              .map((t) => ({ follower_id: uid, following_id: t.id }));
+            if (followRows.length > 0) {
+              await supabase
+                .from('user_follows')
+                .upsert(followRows, { onConflict: 'follower_id,following_id', ignoreDuplicates: true });
+            }
+          }
+        }
+
+        const { error } = await supabase
+          .from('profiles')
+          .update({
+            onboarding_completed: true,
+            onboarding_step: 'completed',
+          })
+          .eq('id', uid);
+
+        if (error) {
+          setStepError(error.message || 'Unable to complete onboarding.');
+          return;
+        }
+
+        const hydrated = await fetchCurrentSupabaseUser();
+        if (hydrated.user) {
+          await syncAuthUser(hydrated.user);
+        }
+        navigate('/', { replace: true });
+        return;
+      }
+
       const res = await fetch('/api/auth/onboarding/complete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -595,19 +837,21 @@ export const OnboardingPage: React.FC = () => {
             <SyntoniaAppIcon size="sm" />
 
             <span className="text-xs font-semibold text-slate-500 tabular-nums">
-              Step {stepIndex + 1} of 4
+              Step {stepIndex + 1} of {activeStepOrder.length}
             </span>
           </div>
 
           <div
-            className="mt-2.5 grid grid-cols-4 gap-1.5"
+            className={`mt-2.5 grid gap-1.5 ${
+              activeStepOrder.length === 5 ? 'grid-cols-5' : 'grid-cols-4'
+            }`}
             role="progressbar"
             aria-valuenow={stepIndex + 1}
             aria-valuemin={1}
-            aria-valuemax={4}
-            aria-label={`Onboarding step ${stepIndex + 1} of 4`}
+            aria-valuemax={activeStepOrder.length}
+            aria-label={`Onboarding step ${stepIndex + 1} of ${activeStepOrder.length}`}
           >
-            {STEP_ORDER.map((item, idx) => {
+            {activeStepOrder.map((item, idx) => {
               const filled = idx <= stepIndex;
               return (
                 <div
@@ -634,6 +878,77 @@ export const OnboardingPage: React.FC = () => {
         }`}
       >
         <AnimatePresence mode="wait">
+          {currentStep === 'dob' && (
+            <motion.section
+              key="step-dob"
+              initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 10 }}
+              animate={prefersReduced ? { opacity: 1 } : { opacity: 1, y: 0 }}
+              exit={prefersReduced ? { opacity: 0 } : { opacity: 0, y: -8 }}
+              transition={{ duration: 0.2, ease: EASE_SMOOTH }}
+              className="flex-1 flex flex-col justify-between gap-8"
+            >
+              <div>
+                <h1 className="font-display font-bold text-2xl sm:text-[28px] text-slate-950 tracking-tight">
+                  Confirm your date of birth
+                </h1>
+                <p className="mt-2 text-sm text-slate-600 leading-relaxed">
+                  Syntonía is strictly for adults aged 18 and above. Your date of birth stays private and is never shown on your profile.
+                </p>
+
+                <form
+                  id="onboarding-dob-form"
+                  onSubmit={handleDobContinue}
+                  className="mt-7 space-y-4"
+                >
+                  {stepError && <FormFeedbackBanner type="error" message={stepError} />}
+
+                  <div>
+                    <label
+                      htmlFor="onboarding-dob-input"
+                      className="block text-xs font-semibold text-slate-700 mb-1.5"
+                    >
+                      Date of Birth
+                    </label>
+                    <div className="relative flex items-center">
+                      <Calendar className="w-4 h-4 text-slate-400 absolute left-3.5 pointer-events-none" />
+                      <input
+                        id="onboarding-dob-input"
+                        type="date"
+                        required
+                        value={dobInput}
+                        onChange={(e) => {
+                          setStepError(null);
+                          setDobInput(e.target.value);
+                        }}
+                        className="w-full h-12 pl-10 pr-4 rounded-xl border border-slate-200 bg-white text-sm font-medium text-slate-900 focus:outline-none focus:border-[#0509F9] focus:ring-2 focus:ring-[#0509F9]/15"
+                      />
+                    </div>
+                  </div>
+                </form>
+              </div>
+
+              <div className="pt-4">
+                <motion.button
+                  type="submit"
+                  form="onboarding-dob-form"
+                  disabled={!dobInput || dobSaving}
+                  whileTap={{ scale: 0.985 }}
+                  transition={SPRING_TACTILE}
+                  className="w-full h-12 rounded-full bg-[#0509F9] hover:bg-[#0407d4] disabled:opacity-45 text-white font-semibold text-[15px] flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                >
+                  {dobSaving ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Verifying eligibility...</span>
+                    </>
+                  ) : (
+                    <span>Continue</span>
+                  )}
+                </motion.button>
+              </div>
+            </motion.section>
+          )}
+
           {currentStep === 'username' && (
             <motion.section
               key="step-username"

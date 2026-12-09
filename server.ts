@@ -1742,6 +1742,7 @@ async function startServer() {
         'comment-image',
         'avatar-image',
         'advocacy-evidence',
+        'partner-verification-doc',
       ];
       if (!allowedKinds.includes(kindHeader)) {
         res.status(400).json({ error: 'Invalid media category.' });
@@ -1780,6 +1781,10 @@ async function startServer() {
         maxBytes = VALIDATION_CONFIG.media.avatarImage.maxBytes;
         allowedMimes = VALIDATION_CONFIG.media.avatarImage.allowedMimeTypes;
         bucketFolder = 'avatars';
+      } else if (kindHeader === 'partner-verification-doc') {
+        maxBytes = VALIDATION_CONFIG.media.partnerVerificationDoc.maxBytes;
+        allowedMimes = VALIDATION_CONFIG.media.partnerVerificationDoc.allowedMimeTypes;
+        bucketFolder = 'partner-verification-docs';
       } else if (kindHeader === 'advocacy-evidence') {
         bucketFolder = 'advocacy-evidence';
         if (VALIDATION_CONFIG.media.advocacyEvidence.allowedVideoMimeTypes.includes(detectedMime)) {

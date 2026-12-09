@@ -1,6 +1,11 @@
 -- =============================================================================
--- SYNTONÍA — SUPABASE POSTGRESQL SCHEMA, CHECK CONSTRAINTS, STORAGE & RLS
--- Mirrors src/config/validationConfig.ts for production deployment
+-- OBSOLETE / SUPERSEDED DRAFT — DO NOT EXECUTE
+-- =============================================================================
+-- This early 5-table draft has been completely superseded by the authoritative
+-- numbered migrations in supabase/migrations/0001 through 0008.
+-- Do NOT run this file in Supabase SQL Editor or alongside 0001–0008: it stores
+-- sensitive PII on public.profiles, omits age/suspension guards, permits
+-- unsafe Storage deletions, and conflicts with the 42-table production schema.
 -- =============================================================================
 
 create extension if not exists "pgcrypto";

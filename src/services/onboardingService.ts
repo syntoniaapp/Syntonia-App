@@ -2,6 +2,7 @@ import { SuggestedAccount } from '../types/syntonia';
 import { VALIDATION_CONFIG } from '../config/validationConfig';
 import { validateUsernameString } from '../utils/validation';
 import { detectFileMagicSignature } from './mediaService';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
 
 export interface UsernameValidationResult {
   valid: boolean;
@@ -30,6 +31,31 @@ export async function checkUsernameAvailability(
       normalized: check.normalized,
       reason: check.error,
     };
+  }
+
+  if (isSupabaseConfigured() && supabase) {
+    const { data: sessionData } = await supabase.auth.getSession();
+    if (sessionData.session) {
+      try {
+        const { data: available, error } = await supabase.rpc('is_username_available', {
+          candidate: check.normalized,
+        });
+        if (!error && typeof available === 'boolean') {
+          if (available) {
+            return { available: true, normalized: check.normalized };
+          }
+          const base = check.normalized.slice(0, 18);
+          return {
+            available: false,
+            normalized: check.normalized,
+            reason: `@${check.normalized} is already taken. Try another username.`,
+            suggestions: [`${base}_ng`, `${base}_1`, `${base}24`],
+          };
+        }
+      } catch {
+        // Fall through to local preview check
+      }
+    }
   }
 
   try {

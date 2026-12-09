@@ -1,4 +1,10 @@
 import { MediaKindKey, VALIDATION_CONFIG } from '../config/validationConfig.ts';
+import { supabase } from '../lib/supabase.ts';
+import {
+  buildOwnerScopedObjectPath,
+  getBucketForMediaKind,
+  isSupabaseMediaConfigured,
+} from './supabaseMediaConfig.ts';
 
 export interface UploadedImageResult {
   url: string;
@@ -252,13 +258,80 @@ async function optimizeOversizedImageIfNeeded(
   };
 }
 
-export function uploadMediaWithProgress(
+function resolveExtensionFromMimeOrName(mimeType: string, fileName: string): string {
+  switch (mimeType.toLowerCase()) {
+    case 'image/jpeg':
+    case 'image/jpg':
+      return 'jpg';
+    case 'image/png':
+      return 'png';
+    case 'image/webp':
+      return 'webp';
+    case 'image/gif':
+      return 'gif';
+    case 'video/mp4':
+      return 'mp4';
+    case 'video/webm':
+      return 'webm';
+    case 'application/pdf':
+      return 'pdf';
+    default: {
+      const ext = fileName.split('.').pop()?.toLowerCase().replace(/[^a-z0-9]/g, '');
+      return ext || 'bin';
+    }
+  }
+}
+
+export async function uploadMediaWithProgress(
   blob: Blob,
   fileName: string,
   mimeType: string,
   kind: MediaKindKey,
   onProgress?: (percent: number) => void
 ): Promise<{ url: string; mimeType: string; sizeBytes: number; storagePath?: string }> {
+  if (isSupabaseMediaConfigured() && supabase) {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const uid = sessionData.session?.user?.id;
+    if (uid) {
+      onProgress?.(20);
+      const policy = getBucketForMediaKind(kind);
+      const ext = resolveExtensionFromMimeOrName(mimeType, fileName);
+      const objectPath = buildOwnerScopedObjectPath(uid, kind, ext);
+
+      const { error } = await supabase.storage
+        .from(policy.bucket)
+        .upload(objectPath, blob, {
+          contentType: mimeType || 'application/octet-stream',
+          upsert: false,
+        });
+
+      if (error) {
+        throw new Error(error.message || 'Could not upload media file to Supabase Storage.');
+      }
+
+      onProgress?.(90);
+      let resolvedUrl = objectPath;
+      if (policy.publicRead) {
+        resolvedUrl = supabase.storage.from(policy.bucket).getPublicUrl(objectPath).data.publicUrl;
+      } else {
+        const { data: signedData } = await supabase.storage
+          .from(policy.bucket)
+          .createSignedUrl(objectPath, 3600);
+        if (signedData?.signedUrl) {
+          resolvedUrl = signedData.signedUrl;
+        }
+      }
+
+      onProgress?.(100);
+      return {
+        url: resolvedUrl,
+        mimeType: mimeType || 'application/octet-stream',
+        sizeBytes: blob.size,
+        storagePath: objectPath,
+      };
+    }
+  }
+
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/media/upload');

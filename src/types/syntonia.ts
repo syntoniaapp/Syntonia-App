@@ -277,7 +277,8 @@ export type PartnerVerificationStatus =
   | 'Not Applied'
   | 'Pending Review'
   | 'Under Verification'
-  | 'Approved';
+  | 'Approved'
+  | 'Rejected';
 
 export type AccountType = 'tenant' | 'partner' | 'admin';
 
@@ -343,7 +344,10 @@ export interface AppNotification {
     | 'security'
     | 'property_request'
     | 'partner_response'
-    | 'request_update';
+    | 'request_update'
+    | 'partner_application'
+    | 'pulse'
+    | 'advertising';
   title: string;
   description: string;
   timestamp: string;
@@ -351,7 +355,7 @@ export interface AppNotification {
   linkTo: string;
 }
 
-export type OnboardingStep = 'username' | 'avatar' | 'interests' | 'community' | 'completed';
+export type OnboardingStep = 'dob' | 'username' | 'avatar' | 'interests' | 'community' | 'completed';
 
 export type AuthProviderType = 'email' | 'google';
 
@@ -375,6 +379,7 @@ export interface UserProfileData {
   isOfficial?: boolean;
   avatarUrl?: string;
   interests?: string[];
+  ageVerified?: boolean;
   onboardingCompleted?: boolean;
   onboardingStep?: OnboardingStep;
   authProvider?: AuthProviderType;
