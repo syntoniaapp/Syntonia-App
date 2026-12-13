@@ -17,6 +17,7 @@ import { SyntoniaAppIcon } from '../components/auth/SyntoniaAppIcon';
 import {
   AuthSignUpFieldErrors,
   initiateGoogleOAuth,
+  isSupabaseAuthConfigured,
   submitLogin,
   submitPasswordReset,
   submitSignUp,
@@ -220,7 +221,7 @@ export const AuthPage: React.FC = () => {
     targetPath: string,
     role?: 'Landlord'
   ) => {
-    if (demoSwitching) return;
+    if (isSupabaseAuthConfigured() || demoSwitching) return;
     setDemoSwitching(modeKey);
     try {
       await switchDemoAccount(modeKey, role);
@@ -731,94 +732,96 @@ export const AuthPage: React.FC = () => {
             </div>
 
             {/* Clearly separated Preview Demo Access while Supabase Auth awaits connection */}
-            <div className="mt-8 pt-6 border-t border-slate-100">
-              <div className="flex items-center justify-between mb-3">
-                <p className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-                  Preview Demo Access
-                </p>
-                <span className="text-[11px] text-slate-400">Select a role to preview</span>
-              </div>
+            {!isSupabaseAuthConfigured() && (
+              <div className="mt-8 pt-6 border-t border-slate-100">
+                <div className="flex items-center justify-between mb-3">
+                  <p className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
+                    Preview Demo Access
+                  </p>
+                  <span className="text-[11px] text-slate-400">Select a role to preview</span>
+                </div>
 
-              <div className="space-y-2">
-                <button
-                  type="button"
-                  disabled={Boolean(demoSwitching)}
-                  onClick={() => handleDemoEnter('tenant', '/')}
-                  className="w-full px-4 py-2.5 rounded-xl border border-slate-200 hover:border-[#0509F9] bg-white flex items-center justify-between text-left transition-colors cursor-pointer disabled:opacity-60"
-                >
-                  <div>
-                    <p className="text-xs font-semibold text-slate-900">Ordinary Tenant</p>
-                    <p className="text-[11px] text-slate-500">adaeze.chukwu@example.ng</p>
-                  </div>
-                  {demoSwitching === 'tenant' ? (
-                    <Loader2 className="w-4 h-4 text-[#0509F9] animate-spin" />
-                  ) : (
-                    <span className="text-xs font-semibold text-[#0509F9]">Enter</span>
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  disabled={Boolean(demoSwitching)}
-                  onClick={() => handleDemoEnter('approved-partner', '/partner-space', 'Landlord')}
-                  className="w-full px-4 py-2.5 rounded-xl border border-[#0509F9]/25 bg-[#EEF1FF]/50 hover:bg-[#EEF1FF] flex items-center justify-between text-left transition-colors cursor-pointer disabled:opacity-60"
-                >
-                  <div className="flex items-center gap-2.5">
-                    <Building2 className="w-4 h-4 text-[#0509F9] shrink-0" />
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    disabled={Boolean(demoSwitching)}
+                    onClick={() => handleDemoEnter('tenant', '/')}
+                    className="w-full px-4 py-2.5 rounded-xl border border-slate-200 hover:border-[#0509F9] bg-white flex items-center justify-between text-left transition-colors cursor-pointer disabled:opacity-60"
+                  >
                     <div>
-                      <p className="text-xs font-semibold text-[#0509F9]">Approved Partner</p>
-                      <p className="text-[11px] text-slate-600">chidi.partner@syntonia.ng</p>
+                      <p className="text-xs font-semibold text-slate-900">Ordinary Tenant</p>
+                      <p className="text-[11px] text-slate-500">adaeze.chukwu@example.ng</p>
                     </div>
-                  </div>
-                  {demoSwitching === 'approved-partner' ? (
-                    <Loader2 className="w-4 h-4 text-[#0509F9] animate-spin" />
-                  ) : (
-                    <span className="text-xs font-semibold text-[#0509F9]">Enter</span>
-                  )}
-                </button>
+                    {demoSwitching === 'tenant' ? (
+                      <Loader2 className="w-4 h-4 text-[#0509F9] animate-spin" />
+                    ) : (
+                      <span className="text-xs font-semibold text-[#0509F9]">Enter</span>
+                    )}
+                  </button>
 
-                <button
-                  type="button"
-                  disabled={Boolean(demoSwitching)}
-                  onClick={() => handleDemoEnter('admin', '/admin')}
-                  className="w-full px-4 py-2.5 rounded-xl border border-slate-200 bg-slate-50/70 hover:border-[#0509F9] flex items-center justify-between text-left transition-colors cursor-pointer disabled:opacity-60"
-                >
-                  <div className="flex items-center gap-2.5">
-                    <ShieldCheck className="w-4 h-4 text-[#0B1238] shrink-0" />
+                  <button
+                    type="button"
+                    disabled={Boolean(demoSwitching)}
+                    onClick={() => handleDemoEnter('approved-partner', '/partner-space', 'Landlord')}
+                    className="w-full px-4 py-2.5 rounded-xl border border-[#0509F9]/25 bg-[#EEF1FF]/50 hover:bg-[#EEF1FF] flex items-center justify-between text-left transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <Building2 className="w-4 h-4 text-[#0509F9] shrink-0" />
+                      <div>
+                        <p className="text-xs font-semibold text-[#0509F9]">Approved Partner</p>
+                        <p className="text-[11px] text-slate-600">chidi.partner@syntonia.ng</p>
+                      </div>
+                    </div>
+                    {demoSwitching === 'approved-partner' ? (
+                      <Loader2 className="w-4 h-4 text-[#0509F9] animate-spin" />
+                    ) : (
+                      <span className="text-xs font-semibold text-[#0509F9]">Enter</span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={Boolean(demoSwitching)}
+                    onClick={() => handleDemoEnter('admin', '/admin')}
+                    className="w-full px-4 py-2.5 rounded-xl border border-slate-200 bg-slate-50/70 hover:border-[#0509F9] flex items-center justify-between text-left transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <ShieldCheck className="w-4 h-4 text-[#0B1238] shrink-0" />
+                      <div>
+                        <p className="text-xs font-semibold text-[#0B1238]">Syntonía Admin</p>
+                        <p className="text-[11px] text-slate-500">operations@syntonia.ng</p>
+                      </div>
+                    </div>
+                    {demoSwitching === 'admin' ? (
+                      <Loader2 className="w-4 h-4 text-[#0509F9] animate-spin" />
+                    ) : (
+                      <span className="text-xs font-semibold text-[#0509F9]">Enter</span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={Boolean(demoSwitching)}
+                    onClick={() => handleDemoEnter('new-onboarding', '/onboarding/username')}
+                    className="w-full px-4 py-2.5 rounded-xl border border-dashed border-slate-300 hover:border-[#0509F9] bg-white flex items-center justify-between text-left transition-colors cursor-pointer disabled:opacity-60"
+                  >
                     <div>
-                      <p className="text-xs font-semibold text-[#0B1238]">Syntonía Admin</p>
-                      <p className="text-[11px] text-slate-500">operations@syntonia.ng</p>
+                      <p className="text-xs font-semibold text-slate-800">
+                        Preview 4-Step Onboarding
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        Starts fresh at Step 1 (Username → Avatar → Interests → Community)
+                      </p>
                     </div>
-                  </div>
-                  {demoSwitching === 'admin' ? (
-                    <Loader2 className="w-4 h-4 text-[#0509F9] animate-spin" />
-                  ) : (
-                    <span className="text-xs font-semibold text-[#0509F9]">Enter</span>
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  disabled={Boolean(demoSwitching)}
-                  onClick={() => handleDemoEnter('new-onboarding', '/onboarding/username')}
-                  className="w-full px-4 py-2.5 rounded-xl border border-dashed border-slate-300 hover:border-[#0509F9] bg-white flex items-center justify-between text-left transition-colors cursor-pointer disabled:opacity-60"
-                >
-                  <div>
-                    <p className="text-xs font-semibold text-slate-800">
-                      Preview 4-Step Onboarding
-                    </p>
-                    <p className="text-[11px] text-slate-500">
-                      Starts fresh at Step 1 (Username → Avatar → Interests → Community)
-                    </p>
-                  </div>
-                  {demoSwitching === 'new-onboarding' ? (
-                    <Loader2 className="w-4 h-4 text-[#0509F9] animate-spin" />
-                  ) : (
-                    <span className="text-xs font-semibold text-[#0509F9]">Start</span>
-                  )}
-                </button>
+                    {demoSwitching === 'new-onboarding' ? (
+                      <Loader2 className="w-4 h-4 text-[#0509F9] animate-spin" />
+                    ) : (
+                      <span className="text-xs font-semibold text-[#0509F9]">Start</span>
+                    )}
+                  </button>
+                </div>
               </div>
-            </div>
+            )}
           </motion.div>
         )}
 

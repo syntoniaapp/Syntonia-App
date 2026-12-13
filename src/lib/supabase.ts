@@ -113,13 +113,29 @@ function createSyntoniaSupabaseClient(): SupabaseClient | null {
   }
 
   const { url, key } = getSupabaseEnv();
+  let projectScope = 'default';
+  try {
+    projectScope = new URL(url).hostname.split('.')[0] || 'default';
+  } catch {
+    projectScope = 'default';
+  }
+
+  if (typeof window !== 'undefined') {
+    try {
+      // Remove legacy unscoped storage key so tokens from another Supabase project never leak across environments.
+      window.localStorage.removeItem('syntonia.supabase.auth');
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+
   return createClient(url, key, {
     auth: {
       persistSession: typeof window !== 'undefined',
       autoRefreshToken: typeof window !== 'undefined',
       detectSessionInUrl: typeof window !== 'undefined',
       flowType: 'pkce',
-      storageKey: 'syntonia.supabase.auth',
+      storageKey: `syntonia.supabase.auth.${projectScope}`,
     },
   });
 }

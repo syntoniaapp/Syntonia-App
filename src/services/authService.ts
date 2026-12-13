@@ -14,7 +14,8 @@ import {
   validatePassword,
   validatePhoneNumber,
 } from '../utils/validation';
-import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import { getSupabaseConfigStatus, isSupabaseConfigured, supabase } from '../lib/supabase';
+import type { Session } from '@supabase/supabase-js';
 
 export interface AuthSignUpInput {
   firstName: string;
@@ -46,6 +47,7 @@ export interface AuthLoginInput {
 export type HydratedUserProfile = UserProfileData & {
   partnerStatus?: PartnerVerificationStatus;
   partnerRole?: PartnerRole | null;
+  partnerRejectionReason?: string | null;
 };
 
 export interface AuthActionResult {
@@ -61,6 +63,45 @@ export interface AuthActionResult {
 
 export function isSupabaseAuthConfigured(): boolean {
   return isSupabaseConfigured() && Boolean(supabase);
+}
+
+export function isUserAccountStandingActive(
+  accountStatus?: 'active' | 'suspended' | 'banned',
+  suspendedUntil?: string | null
+): boolean {
+  if (!accountStatus || accountStatus === 'active') {
+    return true;
+  }
+  if (accountStatus === 'suspended' && suspendedUntil) {
+    const expiryMs = new Date(suspendedUntil).getTime();
+    return Number.isFinite(expiryMs) && expiryMs <= Date.now();
+  }
+  return false;
+}
+
+export function canAccessAdminDashboard(params: {
+  isAuthenticated: boolean;
+  accountType?: AccountType;
+  user?: Pick<UserProfileData, 'accountType' | 'ageVerified' | 'accountStatus' | 'suspendedUntil'>;
+}): boolean {
+  const { isAuthenticated, accountType, user } = params;
+  if (!isAuthenticated) {
+    return false;
+  }
+  const effectiveType = accountType ?? user?.accountType;
+  if (effectiveType !== 'admin') {
+    return false;
+  }
+  if (isSupabaseAuthConfigured()) {
+    return (
+      user?.ageVerified === true &&
+      isUserAccountStandingActive(user?.accountStatus, user?.suspendedUntil)
+    );
+  }
+  return (
+    user?.ageVerified !== false &&
+    isUserAccountStandingActive(user?.accountStatus, user?.suspendedUntil)
+  );
 }
 
 export function resolvePostAuthDestination(user?: Partial<UserProfileData> | null): string {
@@ -172,41 +213,257 @@ export function validateResetEmail(emailRaw: string): string | null {
   return null;
 }
 
+function getJwtIssuerOrigin(accessToken?: string): string | null {
+  if (!accessToken) return null;
+  try {
+    const parts = accessToken.split('.');
+    if (parts.length < 2) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const payload = JSON.parse(atob(padded)) as { iss?: string };
+    return payload.iss ? new URL(payload.iss).origin : null;
+  } catch {
+    return null;
+  }
+}
+
+function isTransientFetchError(err: {
+  code?: string | null;
+  message?: string | null;
+  details?: string | null;
+  name?: string | null;
+  status?: number | null;
+} | null | undefined): boolean {
+  if (!err) return false;
+  const code = (err.code || '').toUpperCase();
+  const status = typeof err.status === 'number' ? err.status : null;
+  const msg = `${err.name || ''} ${err.message || ''} ${err.details || ''}`.toLowerCase();
+  if (status === 0 || status === 502 || status === 503 || status === 504) return true;
+  if (code && code !== 'UNKNOWN') return false;
+  return (
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('network request failed') ||
+    msg.includes('load failed') ||
+    msg.includes('fetch') && msg.includes('typeerror') ||
+    msg.includes('timeout') ||
+    msg.includes('econnreset') ||
+    msg.includes('abort')
+  );
+}
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+type FetchCurrentUserResult = {
+  user: HydratedUserProfile | null;
+  lockedError?: string;
+  diagnosticError?: string;
+};
+
+const inFlightProfileHydrations = new Map<string, Promise<FetchCurrentUserResult>>();
+
 /**
  * Loads the active Supabase session user's profile, private email/phone,
  * selected interests, and partner verification status without ever querying PII for others.
  */
-export async function fetchCurrentSupabaseUser(): Promise<{
-  user: HydratedUserProfile | null;
-  lockedError?: string;
-}> {
+export async function fetchCurrentSupabaseUser(
+  explicitSession?: Session | null
+): Promise<FetchCurrentUserResult> {
   if (!isSupabaseAuthConfigured() || !supabase) {
     return { user: null };
   }
 
-  const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
-  const authUser = sessionData.session?.user;
-  if (sessionErr || !authUser) {
+  const dedupeKey = explicitSession?.user?.id || 'active-session';
+  const existing = inFlightProfileHydrations.get(dedupeKey);
+  if (existing) {
+    return existing;
+  }
+
+  const task = fetchCurrentSupabaseUserInternal(explicitSession).finally(() => {
+    inFlightProfileHydrations.delete(dedupeKey);
+  });
+  inFlightProfileHydrations.set(dedupeKey, task);
+  return task;
+}
+
+async function fetchCurrentSupabaseUserInternal(
+  explicitSession?: Session | null
+): Promise<FetchCurrentUserResult> {
+  if (!isSupabaseAuthConfigured() || !supabase) {
     return { user: null };
+  }
+
+  const projectOrigin = getSupabaseConfigStatus().projectOrigin;
+  let activeSession = explicitSession ?? null;
+  let sessionErrMessage: string | null = null;
+
+  if (!activeSession) {
+    const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
+    activeSession = sessionData.session ?? null;
+    sessionErrMessage = sessionErr?.message ?? null;
+  }
+
+  const authUser = activeSession?.user;
+  if (sessionErrMessage || !authUser) {
+    if (!sessionErrMessage && explicitSession === undefined) {
+      // Normal unauthenticated guest state on initial load
+      return { user: null };
+    }
+    const diagMsg = sessionErrMessage
+      ? `Account profile could not be loaded. Diagnostic [AUTH_SESSION_ERROR]: ${sessionErrMessage}`
+      : 'Account profile could not be loaded. Diagnostic [AUTH_SESSION_MISSING]: Session returned no active user.';
+    console.warn('[Syntonía Login Diagnostic] Session check failed:', {
+      projectOrigin,
+      hasSessionError: Boolean(sessionErrMessage),
+      sessionErrorMessage: sessionErrMessage,
+      hasUser: Boolean(authUser),
+    });
+    return { user: null, diagnosticError: diagMsg };
+  }
+
+  // Guard against stale cross-project JWTs (which cause PGRST301)
+  const tokenIssuerOrigin = getJwtIssuerOrigin(activeSession?.access_token);
+  if (projectOrigin && tokenIssuerOrigin && tokenIssuerOrigin !== projectOrigin) {
+    console.warn('[Syntonía Login Diagnostic] Clearing mismatched project session:', {
+      expectedOrigin: projectOrigin,
+      tokenIssuerOrigin,
+      userId: authUser.id,
+    });
+    await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+    return {
+      user: null,
+      diagnosticError: `Saved session belonged to a different Supabase project (${tokenIssuerOrigin}) than the active preview (${projectOrigin}). Please log in again.`,
+    };
   }
 
   // Reconcile expired temporary suspensions safely server-side
   try {
-    await supabase.rpc('refresh_my_suspension_status');
-  } catch {
-    // Non-blocking if RPC hasn't been deployed yet
+    const { error: rpcErr } = await supabase.rpc('refresh_my_suspension_status');
+    if (rpcErr && !isTransientFetchError(rpcErr)) {
+      console.warn('[Syntonía Login Diagnostic] refresh_my_suspension_status RPC warning:', {
+        code: rpcErr.code ?? null,
+        message: rpcErr.message ?? null,
+        details: rpcErr.details ?? null,
+        hint: rpcErr.hint ?? null,
+      });
+    }
+  } catch (rpcException) {
+    const errObj =
+      rpcException instanceof Error
+        ? { name: rpcException.name, message: rpcException.message }
+        : { message: String(rpcException) };
+    if (!isTransientFetchError(errObj)) {
+      console.warn('[Syntonía Login Diagnostic] refresh_my_suspension_status RPC exception:', rpcException);
+    }
   }
 
-  const { data: profile, error: profileErr } = await supabase
-    .from('profiles')
-    .select(
-      'id, full_name, username, bio, state, city, avatar_url, account_type, account_status, status_reason, suspended_until, is_official, age_verified, pulse_score, followers_count, following_count, roommate_search_active, show_liked_posts_publicly, onboarding_step, onboarding_completed, auth_provider, joined_date'
-    )
-    .eq('id', authUser.id)
-    .maybeSingle();
+  let profile: Record<string, any> | null = null;
+  let profileErr: {
+    code?: string | null;
+    message?: string | null;
+    details?: string | null;
+    hint?: string | null;
+    name?: string | null;
+  } | null = null;
 
-  if (profileErr || !profile) {
-    return { user: null };
+  const retryDelays = [350, 900];
+  for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+    try {
+      const res = await supabase
+        .from('profiles')
+        .select(
+          'id, full_name, username, bio, state, city, avatar_url, account_type, account_status, status_reason, suspended_until, is_official, age_verified, pulse_score, followers_count, following_count, roommate_search_active, show_liked_posts_publicly, onboarding_step, onboarding_completed, auth_provider, joined_date'
+        )
+        .eq('id', authUser.id)
+        .maybeSingle();
+
+      profile = res.data;
+      profileErr = res.error;
+    } catch (err) {
+      profile = null;
+      profileErr = {
+        code: 'UNKNOWN',
+        name: err instanceof Error ? err.name : 'Error',
+        message: err instanceof Error ? err.message : String(err),
+        details: err instanceof Error ? err.stack || null : null,
+        hint: null,
+      };
+    }
+
+    if (!profileErr) {
+      break;
+    }
+
+    const canRetry =
+      attempt < retryDelays.length &&
+      isTransientFetchError(profileErr) &&
+      (typeof navigator === 'undefined' || navigator.onLine !== false);
+
+    if (!canRetry) {
+      break;
+    }
+
+    await waitMs(retryDelays[attempt]);
+  }
+
+  if (profileErr) {
+    const code = profileErr.code || 'UNKNOWN';
+    const message = profileErr.message || 'Unknown Supabase query error';
+    const details = profileErr.details || null;
+    const hint = profileErr.hint || null;
+    const transientNetwork = isTransientFetchError(profileErr);
+
+    if (transientNetwork) {
+      console.warn('[Syntonía Login Diagnostic] public.profiles network fetch unavailable:', {
+        projectOrigin,
+        userId: authUser.id,
+        code,
+        message,
+      });
+    } else {
+      console.error('[Syntonía Login Diagnostic] public.profiles query failed:', {
+        projectOrigin,
+        userId: authUser.id,
+        code,
+        message,
+        details,
+        hint,
+      });
+    }
+
+    if (code === 'PGRST301') {
+      await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+    }
+
+    const extraParts = [details ? `details=${details}` : null, hint ? `hint=${hint}` : null]
+      .filter(Boolean)
+      .join(' | ');
+
+    return {
+      user: null,
+      diagnosticError:
+        code === 'PGRST301'
+          ? `Authentication token could not be verified by ${projectOrigin || 'Supabase'} (PGRST301: ${message}). Your stale local session has been cleared—please try logging in again.`
+          : transientNetwork
+          ? `Unable to reach Syntonía database (${projectOrigin || 'Supabase'}). Check your internet connection and try again.`
+          : `Account profile could not be loaded. Diagnostic [PROFILES_QUERY_ERROR | code=${code}]: ${message}${
+              extraParts ? ` (${extraParts})` : ''
+            }`,
+    };
+  }
+
+  if (!profile) {
+    console.warn('[Syntonía Login Diagnostic] public.profiles query returned no matching row:', {
+      projectOrigin,
+      userId: authUser.id,
+    });
+
+    return {
+      user: null,
+      diagnosticError: `Account profile could not be loaded. Diagnostic [PROFILE_ROW_NOT_FOUND]: Query succeeded with no error, but no public.profiles row was returned for user ${authUser.id}.`,
+    };
   }
 
   if (profile.account_status === 'banned') {
@@ -242,7 +499,7 @@ export async function fetchCurrentSupabaseUser(): Promise<{
       .maybeSingle(),
     supabase
       .from('partner_applications')
-      .select('status, partner_role')
+      .select('status, partner_role, rejection_reason')
       .eq('user_id', authUser.id)
       .maybeSingle(),
     supabase
@@ -302,6 +559,8 @@ export async function fetchCurrentSupabaseUser(): Promise<{
     showLikedPostsPublicly: Boolean(profile.show_liked_posts_publicly),
     promoCodeUsed: priv?.promo_code_used || 'NONE',
     accountType: (profile.account_type as AccountType) || 'tenant',
+    accountStatus: (profile.account_status as 'active' | 'suspended' | 'banned') || 'active',
+    suspendedUntil: profile.suspended_until || null,
     isOfficial: Boolean(profile.is_official),
     avatarUrl: profile.avatar_url || undefined,
     interests,
@@ -311,6 +570,7 @@ export async function fetchCurrentSupabaseUser(): Promise<{
     authProvider: (profile.auth_provider as AuthProviderType) || 'email',
     partnerStatus: (partnerApp?.status as PartnerVerificationStatus) || 'Not Applied',
     partnerRole: (partnerApp?.partner_role as PartnerRole) || null,
+    partnerRejectionReason: partnerApp?.rejection_reason || null,
   };
 
   return { user: hydrated };
@@ -383,7 +643,7 @@ export async function submitSignUp(input: AuthSignUpInput): Promise<AuthActionRe
         };
       }
 
-      const hydrated = await fetchCurrentSupabaseUser();
+      const hydrated = await fetchCurrentSupabaseUser(data.session);
       if (hydrated.lockedError) {
         return { ok: false, error: hydrated.lockedError };
       }
@@ -456,6 +716,17 @@ export async function submitLogin(input: AuthLoginInput): Promise<AuthActionResu
     return { ok: false, error: validationError };
   }
 
+  const supabaseConfig = getSupabaseConfigStatus();
+  if (!isSupabaseAuthConfigured() || !supabase) {
+    console.warn('[Syntonía Auth Diagnostic] Supabase auth not configured for login:', {
+      projectOrigin: supabaseConfig.projectOrigin,
+      category: 'AUTH_CONFIG_ERROR',
+      hasUrl: supabaseConfig.hasUrl,
+      hasKey: supabaseConfig.hasKey,
+      reason: supabaseConfig.reason ?? null,
+    });
+  }
+
   if (isSupabaseAuthConfigured() && supabase) {
     const rawId = input.identifier.trim();
     const emailCheck = validateEmail(rawId);
@@ -466,34 +737,115 @@ export async function submitLogin(input: AuthLoginInput): Promise<AuthActionResu
       };
     }
 
+    const projectOrigin = supabaseConfig.projectOrigin;
+
     try {
       const { data, error } = await supabase.auth.signInWithPassword({
         email: rawId.toLowerCase(),
         password: input.password,
       });
 
-      if (error || !data.session) {
-        const msg = (error?.message || '').toLowerCase();
-        if (msg.includes('confirm')) {
+      const hasSession = Boolean(data?.session);
+
+      if (error || !hasSession) {
+        const errCode =
+          typeof (error as { code?: unknown } | null)?.code === 'string'
+            ? (error as { code: string }).code
+            : null;
+        const errStatus = typeof error?.status === 'number' ? error.status : null;
+        const errName = error?.name ?? null;
+        const errMessage = error?.message ?? null;
+        const msgLower = (errMessage || '').toLowerCase();
+        const codeLower = (errCode || '').toLowerCase();
+        const nameLower = (errName || '').toLowerCase();
+
+        let category:
+          | 'AUTH_NETWORK_ERROR'
+          | 'AUTH_CONFIG_ERROR'
+          | 'AUTH_EMAIL_UNCONFIRMED'
+          | 'AUTH_INVALID_CREDENTIALS'
+          | 'AUTH_NO_SESSION'
+          | 'AUTH_ERROR' = 'AUTH_ERROR';
+        let userHeadline = 'Authentication failed.';
+
+        if (!error && !hasSession) {
+          category = 'AUTH_NO_SESSION';
+          userHeadline = 'Sign-in returned no active session.';
+        } else if (
+          nameLower.includes('retryablefetch') ||
+          errStatus === 0 ||
+          errStatus === 502 ||
+          errStatus === 503 ||
+          errStatus === 504 ||
+          msgLower.includes('failed to fetch') ||
+          msgLower.includes('network') ||
+          msgLower.includes('timeout') ||
+          msgLower.includes('load failed') ||
+          msgLower.includes('abort')
+        ) {
+          category = 'AUTH_NETWORK_ERROR';
+          userHeadline = 'Network error reaching Supabase authentication service.';
+        } else if (
+          codeLower === 'invalid_api_key' ||
+          codeLower === 'email_provider_disabled' ||
+          codeLower === 'provider_disabled' ||
+          errStatus === 401 ||
+          errStatus === 403 ||
+          msgLower.includes('api key') ||
+          msgLower.includes('apikey') ||
+          msgLower.includes('provider is not enabled') ||
+          msgLower.includes('not configured')
+        ) {
+          category = 'AUTH_CONFIG_ERROR';
+          userHeadline = 'Supabase project or authentication configuration error.';
+        } else if (
+          codeLower === 'email_not_confirmed' ||
+          msgLower.includes('email not confirmed')
+        ) {
+          category = 'AUTH_EMAIL_UNCONFIRMED';
+          userHeadline = 'Please confirm your email address via the verification link before logging in.';
+        } else if (
+          codeLower === 'invalid_credentials' ||
+          msgLower.includes('invalid login credentials') ||
+          msgLower.includes('invalid email or password')
+        ) {
+          category = 'AUTH_INVALID_CREDENTIALS';
+          userHeadline = 'Invalid email address or password. Please check your credentials and try again.';
+        }
+
+        console.warn('[Syntonía Auth Diagnostic] signInWithPassword failed:', {
+          projectOrigin,
+          category,
+          code: errCode,
+          status: errStatus,
+          name: errName,
+          message: errMessage,
+          hasSession,
+        });
+
+        if (category === 'AUTH_INVALID_CREDENTIALS' || category === 'AUTH_EMAIL_UNCONFIRMED') {
           return {
             ok: false,
-            error: 'Please confirm your email address via the verification link before logging in.',
+            error: userHeadline,
           };
         }
+
         return {
           ok: false,
-          error: 'Invalid email address or password. Please check your credentials and try again.',
+          error: `${userHeadline}${errMessage ? ` (${errMessage})` : ''}`,
         };
       }
 
-      const hydrated = await fetchCurrentSupabaseUser();
+      const hydrated = await fetchCurrentSupabaseUser(data.session);
       if (hydrated.lockedError) {
         return { ok: false, error: hydrated.lockedError };
       }
       if (!hydrated.user) {
         return {
           ok: false,
-          error: 'Account profile could not be loaded. Contact Syntonía Support.',
+          error:
+            hydrated.diagnosticError ||
+            'Account profile could not be loaded. Contact Syntonía Support.',
         };
       }
 
@@ -502,10 +854,48 @@ export async function submitLogin(input: AuthLoginInput): Promise<AuthActionResu
         user: hydrated.user,
         destination: resolvePostAuthDestination(hydrated.user),
       };
-    } catch {
+    } catch (err) {
+      const errCode =
+        typeof (err as { code?: unknown } | null)?.code === 'string'
+          ? (err as { code: string }).code
+          : null;
+      const errStatus =
+        typeof (err as { status?: unknown } | null)?.status === 'number'
+          ? (err as { status: number }).status
+          : null;
+      const errName = err instanceof Error ? err.name : 'UnknownError';
+      const errMessage = err instanceof Error ? err.message : String(err);
+      const msgLower = errMessage.toLowerCase();
+      const nameLower = errName.toLowerCase();
+
+      const category: 'AUTH_NETWORK_ERROR' | 'AUTH_CONFIG_ERROR' | 'AUTH_ERROR' =
+        nameLower.includes('retryablefetch') ||
+        nameLower.includes('abort') ||
+        (nameLower === 'typeerror' && msgLower.includes('fetch')) ||
+        msgLower.includes('failed to fetch') ||
+        msgLower.includes('network') ||
+        msgLower.includes('load failed')
+          ? 'AUTH_NETWORK_ERROR'
+          : msgLower.includes('invalid url') || msgLower.includes('apikey') || msgLower.includes('api key')
+          ? 'AUTH_CONFIG_ERROR'
+          : 'AUTH_ERROR';
+
+      console.warn('[Syntonía Auth Diagnostic] signInWithPassword exception:', {
+        projectOrigin,
+        category,
+        code: errCode,
+        status: errStatus,
+        name: errName,
+        message: errMessage,
+        hasSession: false,
+      });
+
       return {
         ok: false,
-        error: 'Unable to reach Syntonía authentication service. Please try again.',
+        error:
+          category === 'AUTH_CONFIG_ERROR'
+            ? 'Supabase project or authentication configuration error. Please contact support.'
+            : 'Unable to reach Syntonía authentication service. Please check your connection and try again.',
       };
     }
   }

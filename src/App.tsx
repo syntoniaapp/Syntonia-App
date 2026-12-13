@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { BrowserRouter, Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { Lock } from 'lucide-react';
 import { MotionConfig } from 'motion/react';
 import { SyntoniaProvider, useSyntonia } from './context/SyntoniaContext';
 import { MediaViewerProvider } from './context/MediaViewerContext';
@@ -27,6 +28,7 @@ import { PropertyDetailPage } from './pages/PropertyDetailPage';
 import { PublicProfilePage } from './pages/PublicProfilePage';
 import { PulsePage } from './pages/PulsePage';
 import { RoommatesPage } from './pages/RoommatesPage';
+import { StorageOwnershipDiagnosticPage } from './pages/StorageOwnershipDiagnosticPage';
 import { resolvePostAuthDestination } from './services/authService';
 
 const SPLASH_SESSION_KEY = 'syntonia_splash_done';
@@ -82,6 +84,57 @@ const GuestOnlyRoute: React.FC<{ children: React.ReactNode }> = ({ children }) =
 
   if (isDemoAuthenticated) {
     return <Navigate to={resolvePostAuthDestination(user)} replace />;
+  }
+
+  return <>{children}</>;
+};
+
+const RequireAdmin: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { isAuthInitialized, isDemoAuthenticated, isVerifiedAdmin, user } = useSyntonia();
+  const location = useLocation();
+
+  if (!isAuthInitialized) {
+    return null;
+  }
+
+  if (!isDemoAuthenticated) {
+    return <Navigate to="/auth" replace state={{ from: location }} />;
+  }
+
+  if (!isVerifiedAdmin) {
+    return (
+      <div className="max-w-xl mx-auto bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 text-center space-y-4">
+        <div className="w-14 h-14 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center mx-auto">
+          <Lock className="w-7 h-7" />
+        </div>
+        <div className="space-y-1.5">
+          <p className="text-xs font-mono font-semibold text-rose-600 uppercase tracking-wider">
+            403 Forbidden · Authorised Syntonía Administration Required
+          </p>
+          <h1 className="font-display font-bold text-xl sm:text-2xl text-[#0B1238]">
+            Administration Dashboard Is Restricted
+          </h1>
+          <p className="text-sm text-slate-600 leading-relaxed">
+            Your signed-in account ({user.email || 'Member'}) does not satisfy Syntonía’s active, age-verified administrator requirements.
+          </p>
+        </div>
+
+        <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-2">
+          <Link
+            to="/profile"
+            className="w-full sm:w-auto px-6 py-2.5 rounded-full bg-[#0509F9] text-white text-sm font-semibold hover:bg-[#0407d4] transition-colors"
+          >
+            Go to Profile Settings
+          </Link>
+          <Link
+            to="/"
+            className="w-full sm:w-auto px-6 py-2.5 rounded-full border border-slate-200 text-slate-700 text-sm font-semibold hover:border-slate-300"
+          >
+            Back to Home
+          </Link>
+        </div>
+      </div>
+    );
   }
 
   return <>{children}</>;
@@ -166,11 +219,22 @@ const AppRoutesWithSplash: React.FC = () => {
           <Route path="/pulse" element={<PulsePage />} />
           <Route path="/partner" element={<PartnerPage />} />
           <Route path="/partner-space" element={<PartnerSpacePage />} />
-          <Route path="/admin" element={<AdminPage />} />
+          <Route
+            path="/admin"
+            element={
+              <RequireAdmin>
+                <AdminPage />
+              </RequireAdmin>
+            }
+          />
           <Route path="/create" element={<CreatePage />} />
           <Route path="/messages" element={<MessagesPage />} />
           <Route path="/notifications" element={<NotificationsPage />} />
           <Route path="/profile" element={<ProfilePage />} />
+          <Route
+            path="/diagnostics/storage-ownership"
+            element={<StorageOwnershipDiagnosticPage />}
+          />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>

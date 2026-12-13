@@ -175,9 +175,166 @@ export function renderCroppedAvatarDataUrl(
   });
 }
 
+export interface EligibleCommunityProfilesResult {
+  accounts: SuggestedAccount[];
+  error?: string;
+}
+
+export interface FollowedProfileIdsResult {
+  ids: string[];
+  error?: string;
+}
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isValidUuid(value: string): boolean {
+  return UUID_REGEX.test(value.trim());
+}
+
+function computeProfileInitials(fullName?: string | null, username?: string | null): string {
+  const cleaned = (fullName || '').trim();
+  if (cleaned) {
+    const parts = cleaned.split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) {
+      return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+    }
+    return parts[0].slice(0, 2).toUpperCase();
+  }
+  const handle = (username || '').trim().replace(/^@+/, '');
+  return handle ? handle.slice(0, 2).toUpperCase() : 'SY';
+}
+
+function deriveCommunityCategoryLabel(row: {
+  is_official?: boolean | null;
+  account_type?: string | null;
+  state?: string | null;
+}): string {
+  if (row.is_official) return 'Official Platform';
+  if (row.account_type === 'partner') return 'Verified Partner';
+  if (row.account_type === 'admin') return 'Syntonía Team';
+  return row.state?.trim() ? `${row.state.trim()} Member` : 'Community Member';
+}
+
 /**
- * Sorts sample suggested accounts so profiles matching the user's selected
- * onboarding interests appear first, keeping Syntonía Official prominently visible.
+ * Fetches eligible public.profiles rows from Supabase for Community discovery & onboarding.
+ * Excludes the current user, profiles without usernames, inactive/suspended/banned users,
+ * unverified (<18) profiles, and profiles that have not completed onboarding.
+ */
+export async function fetchEligibleCommunityAccounts(
+  currentUserId: string
+): Promise<EligibleCommunityProfilesResult> {
+  if (!isSupabaseConfigured() || !supabase || !currentUserId) {
+    return { accounts: [] };
+  }
+
+  const { data, error } = await supabase
+    .from('profiles')
+    .select(
+      'id, username, full_name, initials, avatar_url, bio, state, account_type, account_status, is_official, age_verified, onboarding_completed, pulse_score'
+    )
+    .neq('id', currentUserId)
+    .not('username', 'is', null)
+    .neq('username', '')
+    .eq('account_status', 'active')
+    .eq('age_verified', true)
+    .eq('onboarding_completed', true)
+    .order('is_official', { ascending: false })
+    .order('pulse_score', { ascending: false })
+    .limit(24);
+
+  if (error) {
+    console.error('[Syntonía Community] Failed to fetch eligible profiles:', {
+      code: error.code ?? null,
+      message: error.message,
+      details: error.details ?? null,
+      hint: error.hint ?? null,
+    });
+    return {
+      accounts: [],
+      error: error.message || 'Unable to load suggested community accounts.',
+    };
+  }
+
+  const accounts: SuggestedAccount[] = (data || [])
+    .filter(
+      (row) =>
+        Boolean(row.id) &&
+        row.id !== currentUserId &&
+        typeof row.username === 'string' &&
+        row.username.trim().length > 0 &&
+        row.account_status === 'active' &&
+        row.age_verified === true &&
+        row.onboarding_completed === true
+    )
+    .map((row) => {
+      const cleanUsername = row.username!.trim().replace(/^@+/, '');
+      const cleanState = (row.state || '').trim() || 'Nigeria';
+      const cleanBio = (row.bio || '').trim();
+      return {
+        id: row.id,
+        name: (row.full_name || '').trim() || `@${cleanUsername}`,
+        handle: `@${cleanUsername}`,
+        initials:
+          (row.initials || '').trim() || computeProfileInitials(row.full_name, cleanUsername),
+        bio:
+          cleanBio ||
+          (cleanState
+            ? `Active Syntonía member in ${cleanState}.`
+            : 'Active Syntonía community member.'),
+        state: cleanState,
+        pulse: Math.round(Number(row.pulse_score ?? 100)),
+        isOfficial: Boolean(row.is_official),
+        isFollowing: false,
+        categoryLabel: deriveCommunityCategoryLabel(row),
+        avatarUrl: row.avatar_url || undefined,
+      };
+    });
+
+  return { accounts };
+}
+
+/**
+ * Fetches the profile UUIDs already followed by the signed-in user from public.user_follows.
+ */
+export async function fetchFollowedProfileIds(
+  currentUserId: string
+): Promise<FollowedProfileIdsResult> {
+  if (!isSupabaseConfigured() || !supabase || !currentUserId) {
+    return { ids: [] };
+  }
+
+  const { data, error } = await supabase
+    .from('user_follows')
+    .select('following_id')
+    .eq('follower_id', currentUserId);
+
+  if (error) {
+    console.error('[Syntonía Community] Failed to load existing follows:', {
+      code: error.code ?? null,
+      message: error.message,
+      details: error.details ?? null,
+      hint: error.hint ?? null,
+    });
+    return {
+      ids: [],
+      error: error.message || 'Unable to check existing follow relationships.',
+    };
+  }
+
+  const ids = Array.from(
+    new Set(
+      (data || [])
+        .map((row) => row.following_id)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0 && id !== currentUserId)
+    )
+  );
+
+  return { ids };
+}
+
+/**
+ * Sorts suggested accounts so official accounts and profiles matching the user's
+ * selected onboarding interests appear first.
  */
 export function rankSuggestedAccountsByInterests(
   accounts: SuggestedAccount[],
@@ -185,8 +342,9 @@ export function rankSuggestedAccountsByInterests(
 ): SuggestedAccount[] {
   const interestSet = new Set(selectedInterests.map((i) => i.toLowerCase()));
   return [...accounts].sort((a, b) => {
-    if (a.handle === '@syntonia') return -1;
-    if (b.handle === '@syntonia') return 1;
+    if (Boolean(a.isOfficial) !== Boolean(b.isOfficial)) {
+      return a.isOfficial ? -1 : 1;
+    }
     const scoreA = (a.interests || []).reduce(
       (sum, tag) => sum + (interestSet.has(tag.toLowerCase()) ? 1 : 0),
       0

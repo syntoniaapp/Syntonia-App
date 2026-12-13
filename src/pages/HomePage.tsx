@@ -2,11 +2,13 @@ import React from 'react';
 import { Link } from 'react-router-dom';
 import { motion, useReducedMotion } from 'motion/react';
 import {
+  AlertCircle,
   ArrowRight,
   BedDouble,
   Building2,
   Flame,
   Home as HomeIcon,
+  RefreshCw,
   Store,
   Users,
 } from 'lucide-react';
@@ -28,10 +30,13 @@ import { HomePostComposer } from '../components/community/HomePostComposer';
 import { PullToRefresh } from '../components/home/PullToRefresh';
 import { PropertyCardSkeleton, SocialPostSkeleton } from '../components/common/Skeletons';
 import { EASE_SMOOTH } from '../components/common/MotionPrimitives';
+import { isSupabaseAuthConfigured } from '../services/authService';
 
 export const HomePage: React.FC = () => {
   const {
     properties,
+    propertiesLoading,
+    propertiesError,
     posts,
     refreshHomeFeed,
     isInitialFeedLoading,
@@ -43,8 +48,13 @@ export const HomePage: React.FC = () => {
 
   useRestoreScrollOnReady(!isInitialFeedLoading);
 
-  const approvedProperties = properties.filter((p) => p.approvalStatus === 'Approved');
-  const nearYouProperties = approvedProperties.slice(0, 4);
+  const supabaseActive = isSupabaseAuthConfigured();
+  const approvedAvailableProperties = properties.filter(
+    (p) => p.approvalStatus === 'Approved' && p.availability === 'Available'
+  );
+  const nearYouProperties = approvedAvailableProperties.slice(0, 4);
+  const showPropertiesSkeleton =
+    (isInitialFeedLoading || propertiesLoading) && nearYouProperties.length === 0;
   const featuredAd = FEATURED_SPACE_ADS[0];
 
   const quickShortcuts = [
@@ -93,7 +103,9 @@ export const HomePage: React.FC = () => {
                 Properties Near You
               </h2>
               <p className="hidden sm:block text-xs text-slate-500">
-                Sample listings across Lagos, Abuja & Ogun · Private partner phone numbers protected
+                {supabaseActive
+                  ? 'Available approved listings across Nigeria · Private partner phone numbers protected'
+                  : 'Sample listings across Lagos, Abuja & Ogun · Private partner phone numbers protected'}
               </p>
             </div>
             <Link
@@ -105,24 +117,62 @@ export const HomePage: React.FC = () => {
             </Link>
           </div>
 
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-5">
-            {isInitialFeedLoading
-              ? Array.from({ length: 4 }).map((_, i) => <PropertyCardSkeleton key={i} />)
-              : nearYouProperties.map((property, idx) => (
-                  <motion.div
-                    key={property.id}
-                    initial={skipEntrance ? false : { opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{
-                      duration: 0.22,
-                      delay: skipEntrance ? 0 : idx * 0.04,
-                      ease: EASE_SMOOTH,
-                    }}
-                  >
-                    <PropertyCard property={property} />
-                  </motion.div>
-                ))}
-          </div>
+          {showPropertiesSkeleton ? (
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-5">
+              {Array.from({ length: 4 }).map((_, i) => (
+                <PropertyCardSkeleton key={i} />
+              ))}
+            </div>
+          ) : propertiesError && nearYouProperties.length === 0 ? (
+            <div className="bg-white border border-rose-200 rounded-2xl p-6 text-center space-y-2.5">
+              <AlertCircle className="w-7 h-7 text-rose-500 mx-auto" />
+              <p className="font-display font-semibold text-sm text-slate-900">
+                Unable to load properties
+              </p>
+              <p className="text-xs text-slate-600 max-w-md mx-auto">{propertiesError}</p>
+              <button
+                type="button"
+                onClick={() => void refreshHomeFeed().catch(() => {})}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#0509F9] text-white text-xs font-semibold hover:bg-[#0407d4] cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Try Again</span>
+              </button>
+            </div>
+          ) : nearYouProperties.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-2xl p-6 text-center space-y-2">
+              <Building2 className="w-7 h-7 text-slate-300 mx-auto" />
+              <p className="font-display font-semibold text-sm text-slate-900">
+                No available properties right now
+              </p>
+              <p className="text-xs text-slate-500 max-w-md mx-auto">
+                Check the full Property Marketplace or submit a property request for tailored matches.
+              </p>
+              <Link
+                to="/properties"
+                className="inline-flex items-center px-4 py-2 rounded-full bg-[#0509F9] text-white text-xs font-semibold hover:bg-[#0407d4]"
+              >
+                Browse Marketplace
+              </Link>
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-5">
+              {nearYouProperties.map((property, idx) => (
+                <motion.div
+                  key={property.id}
+                  initial={skipEntrance ? false : { opacity: 0, y: 10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{
+                    duration: 0.22,
+                    delay: skipEntrance ? 0 : idx * 0.04,
+                    ease: EASE_SMOOTH,
+                  }}
+                >
+                  <PropertyCard property={property} />
+                </motion.div>
+              ))}
+            </div>
+          )}
         </section>
 
         {/* 4. Featured Space (Compact on mobile, full banner on desktop) */}

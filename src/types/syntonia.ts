@@ -6,6 +6,18 @@ export type RentalDuration = 'per annum' | 'per night' | 'per month';
 
 export type FurnishingStatus = 'Furnished' | 'Semi-Furnished' | 'Unfurnished';
 
+export type PropertyApprovalStatus =
+  | 'Approved'
+  | 'Pending Admin Review'
+  | 'Rejected'
+  | 'Suspended';
+
+export interface PropertyCategoryOption {
+  slug: PropertyCategory;
+  label: string;
+  defaultDuration: RentalDuration;
+}
+
 export interface PropertyGalleryItem {
   id: string;
   url?: string;
@@ -42,7 +54,7 @@ export interface PropertyListing {
   featured?: boolean;
   createdAt: string;
   partnerRoleLabel: 'Landlord' | 'Direct Caretaker' | 'Direct Agent';
-  approvalStatus: 'Approved' | 'Pending Admin Review';
+  approvalStatus: PropertyApprovalStatus;
 }
 
 export type CommunityFeedTab = 'for-you' | 'trending' | 'nigeria' | 'campus';
@@ -376,6 +388,8 @@ export interface UserProfileData {
   showLikedPostsPublicly: boolean;
   promoCodeUsed: string;
   accountType?: AccountType;
+  accountStatus?: 'active' | 'suspended' | 'banned';
+  suspendedUntil?: string | null;
   isOfficial?: boolean;
   avatarUrl?: string;
   interests?: string[];

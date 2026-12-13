@@ -34,6 +34,8 @@ import {
 } from '../utils/validation';
 import { FieldError } from '../components/common/ValidationMessage';
 import { PropertyImageManager } from '../components/common/MediaUploaders';
+import { isSupabaseAuthConfigured } from '../services/authService';
+import { fetchMyPartnerApplication } from '../services/partnerService';
 
 type PartnerTab = 'submit' | 'listings' | 'enquiries' | 'payments' | 'tenants' | 'reports';
 
@@ -47,19 +49,37 @@ const PARTNER_SAMPLE_GALLERY: PropertyGalleryItem[] = [
 
 export const PartnerPage: React.FC = () => {
   const {
+    user,
     partnerStatus,
     partnerRole,
+    partnerRejectionReason,
     partnerManagedListings,
     partnerRentals,
     partnerEnquiries,
     partnerMaintenance,
     submitPartnerApplication,
+    refreshPartnerApplicationStatus,
     refreshPartnerSpaceListings,
     createPartnerSpaceListing,
     setDemoPartnerStatus,
   } = useSyntonia();
 
+  const supabaseActive = isSupabaseAuthConfigured();
   const [activeTab, setActiveTab] = useState<PartnerTab>('listings');
+  const [isResubmitting, setIsResubmitting] = useState(false);
+  const [loadingExistingApp, setLoadingExistingApp] = useState(false);
+
+  useEffect(() => {
+    if (supabaseActive) {
+      void refreshPartnerApplicationStatus();
+    }
+  }, [supabaseActive, refreshPartnerApplicationStatus]);
+
+  useEffect(() => {
+    if (partnerStatus !== 'Rejected' && isResubmitting) {
+      setIsResubmitting(false);
+    }
+  }, [partnerStatus, isResubmitting]);
 
   useEffect(() => {
     if (partnerStatus === 'Approved') {
@@ -76,20 +96,32 @@ export const PartnerPage: React.FC = () => {
     role: 'Landlord' as PartnerRole,
     businessName: '',
     yearsExperience: '3',
-    areasOfOperation: 'Lekki, Ikoyi, Yaba',
-    propertiesManaged: '2',
+    areasOfOperation: '',
+    propertiesManaged: '',
     idType: 'National Identity Number (NIN)',
-    idNumber: '',
+    idNumberLast4: '',
     directRelationshipExplanation: '',
     directAuthAgreed: false,
   });
+
+  useEffect(() => {
+    if (!supabaseActive) return;
+    setAppForm((prev) => ({
+      ...prev,
+      fullName: prev.fullName || user.fullName || '',
+      email: prev.email || user.email || '',
+      phone: prev.phone || user.phone || '',
+      state: prev.state || user.state || 'Lagos',
+    }));
+  }, [supabaseActive, user.fullName, user.email, user.phone, user.state]);
+
   const [appError, setAppError] = useState<string | null>(null);
   const [appSubmitting, setAppSubmitting] = useState(false);
   const [appFieldErrors, setAppFieldErrors] = useState<{
     fullName?: string;
     email?: string;
     phone?: string;
-    idNumber?: string;
+    idNumberLast4?: string;
     residentialAddress?: string;
     directRelationshipExplanation?: string;
     directAuthAgreed?: string;
@@ -147,6 +179,47 @@ export const PartnerPage: React.FC = () => {
     if (propError) setPropError(null);
   };
 
+  const handleStartResubmit = async () => {
+    if (!supabaseActive) {
+      await setDemoPartnerStatus('Not Applied', partnerRole || 'Landlord');
+      return;
+    }
+
+    setAppError(null);
+    setLoadingExistingApp(true);
+    try {
+      const existing = await fetchMyPartnerApplication();
+      if (existing) {
+        setAppForm({
+          fullName: existing.fullLegalName,
+          email: existing.contactEmail,
+          phone: existing.contactPhone,
+          residentialAddress: existing.residentialAddress,
+          state: existing.state || 'Lagos',
+          role: existing.partnerRole,
+          businessName: existing.businessOrAgencyName,
+          yearsExperience: existing.yearsExperience || '3',
+          areasOfOperation: existing.areasOfOperation,
+          propertiesManaged: existing.propertiesManagedEstimate,
+          idType: existing.idType || 'National Identity Number (NIN)',
+          idNumberLast4: existing.idNumberLast4,
+          directRelationshipExplanation: existing.directRelationshipExplanation,
+          directAuthAgreed: false,
+        });
+      }
+      setIsResubmitting(true);
+    } catch (err) {
+      setAppError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to load your previous application details.'
+      );
+      setIsResubmitting(true);
+    } finally {
+      setLoadingExistingApp(false);
+    }
+  };
+
   const handleApplicationSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAppError(null);
@@ -161,8 +234,14 @@ export const PartnerPage: React.FC = () => {
     const phoneCheck = validatePhoneNumber(appForm.phone, true);
     if (!phoneCheck.valid) nextErrors.phone = phoneCheck.error;
 
-    if (appForm.idNumber.trim().length < 5) {
-      nextErrors.idNumber = 'Enter a valid government ID number.';
+    const cleanLast4 = appForm.idNumberLast4.trim().replace(/\s+/g, '');
+    if (
+      cleanLast4.length < 2 ||
+      cleanLast4.length > 8 ||
+      !/^[a-zA-Z0-9-]+$/.test(cleanLast4)
+    ) {
+      nextErrors.idNumberLast4 =
+        'Enter only the last 4 digits (2–8 characters) of your government ID number.';
     }
 
     const addrCheck = validateTextRule('addressDescription', appForm.residentialAddress);
@@ -196,13 +275,15 @@ export const PartnerPage: React.FC = () => {
         role: appForm.role,
         businessName: appForm.businessName.trim(),
         yearsExperience: appForm.yearsExperience,
-        areasOfOperation: appForm.areasOfOperation,
-        propertiesManaged: appForm.propertiesManaged,
+        areasOfOperation: appForm.areasOfOperation.trim(),
+        propertiesManaged: appForm.propertiesManaged.trim(),
         idType: appForm.idType,
-        idNumber: appForm.idNumber.trim(),
+        idNumberLast4: cleanLast4,
         directRelationshipExplanation:
           relCheck.cleanedText || appForm.directRelationshipExplanation.trim(),
+        directAuthAgreed: appForm.directAuthAgreed,
       });
+      setIsResubmitting(false);
     } catch (err) {
       setAppError(err instanceof Error ? err.message : 'Unable to submit partner application.');
     } finally {
@@ -318,63 +399,88 @@ export const PartnerPage: React.FC = () => {
           </p>
         </div>
 
-        <div className="bg-[#F6F7FB] border border-slate-200 rounded-xl p-3 space-y-1.5 shrink-0">
-          <p className="text-[11px] font-semibold text-slate-600">
-            Demo Verification State Preview:
-          </p>
-          <div className="flex flex-wrap gap-1.5">
-            {(['Not Applied', 'Pending Review', 'Approved'] as const).map((status) => {
-              const isSelected = partnerStatus === status;
-              return (
-                <button
-                  key={status}
-                  type="button"
-                  onClick={() => setDemoPartnerStatus(status, partnerRole || 'Landlord')}
-                  className={`relative px-3 py-1 rounded-full text-[11px] font-semibold transition-colors cursor-pointer ${
-                    isSelected
-                      ? 'text-white'
-                      : 'bg-white border border-slate-200 text-slate-700'
-                  }`}
+        {!supabaseActive ? (
+          <div className="bg-[#F6F7FB] border border-slate-200 rounded-xl p-3 space-y-1.5 shrink-0">
+            <p className="text-[11px] font-semibold text-slate-600">
+              Demo Verification State Preview:
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {(['Not Applied', 'Pending Review', 'Approved'] as const).map((status) => {
+                const isSelected = partnerStatus === status;
+                return (
+                  <button
+                    key={status}
+                    type="button"
+                    onClick={() => setDemoPartnerStatus(status, partnerRole || 'Landlord')}
+                    className={`relative px-3 py-1 rounded-full text-[11px] font-semibold transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'text-white'
+                        : 'bg-white border border-slate-200 text-slate-700'
+                    }`}
+                  >
+                    {isSelected && (
+                      <motion.span
+                        layoutId="partner-status-pill"
+                        transition={SPRING_TACTILE}
+                        className="absolute inset-0 rounded-full bg-[#0509F9]"
+                      />
+                    )}
+                    <span className="relative z-10">{status}</span>
+                  </button>
+                );
+              })}
+              {partnerStatus === 'Approved' && (
+                <Link
+                  to="/partner-space"
+                  className="px-3 py-1 rounded-full bg-[#0B1238] text-white text-[11px] font-semibold hover:bg-slate-800"
                 >
-                  {isSelected && (
-                    <motion.span
-                      layoutId="partner-status-pill"
-                      transition={SPRING_TACTILE}
-                      className="absolute inset-0 rounded-full bg-[#0509F9]"
-                    />
-                  )}
-                  <span className="relative z-10">{status}</span>
-                </button>
-              );
-            })}
-            {partnerStatus === 'Approved' && (
-              <Link
-                to="/partner-space"
-                className="px-3 py-1 rounded-full bg-[#0B1238] text-white text-[11px] font-semibold hover:bg-slate-800"
-              >
-                Open Partner Space →
-              </Link>
-            )}
+                  Open Partner Space →
+                </Link>
+              )}
+            </div>
           </div>
-        </div>
+        ) : (
+          partnerStatus === 'Approved' && (
+            <Link
+              to="/partner-space"
+              className="px-4 py-2 rounded-full bg-[#0B1238] text-white text-xs font-semibold hover:bg-slate-800 shrink-0 self-start lg:self-center"
+            >
+              Open Partner Space →
+            </Link>
+          )
+        )}
       </section>
 
       <AnimatePresence mode="wait">
         <motion.div
-          key={partnerStatus}
+          key={`${partnerStatus}-${isResubmitting ? 'resubmit' : 'view'}`}
           initial={{ opacity: 0, y: 8 }}
           animate={{ opacity: 1, y: 0 }}
           exit={{ opacity: 0, y: -6 }}
           transition={{ duration: 0.2, ease: EASE_SMOOTH }}
         >
       {/* State 1: Partner Onboarding Form matching UI Reference */}
-      {partnerStatus === 'Not Applied' && (
+      {(partnerStatus === 'Not Applied' || (partnerStatus === 'Rejected' && isResubmitting)) && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <form
             onSubmit={handleApplicationSubmit}
             noValidate
             className="lg:col-span-8 bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4 text-xs"
           >
+            {partnerStatus === 'Rejected' && isResubmitting && (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-between gap-3">
+                <p className="text-xs text-amber-900">
+                  Updating your previous partner application for resubmission.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setIsResubmitting(false)}
+                  className="text-xs font-semibold text-amber-900 underline cursor-pointer shrink-0"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
             <FormFeedbackBanner type="error" message={appError} />
 
             {/* 3-Button Segmented Role Selector matching UI Reference */}
@@ -525,17 +631,49 @@ export const PartnerPage: React.FC = () => {
               <div>
                 <input
                   type="text"
-                  value={appForm.idNumber}
+                  maxLength={4}
+                  value={appForm.idNumberLast4}
                   onChange={(e) => {
-                    setAppForm({ ...appForm, idNumber: e.target.value });
-                    clearAppFieldError('idNumber');
+                    setAppForm({
+                      ...appForm,
+                      idNumberLast4: e.target.value.replace(/[^a-zA-Z0-9-]/g, ''),
+                    });
+                    clearAppFieldError('idNumberLast4');
                   }}
-                  placeholder="Government ID Number *"
+                  placeholder="Last 4 Digits of ID Number *"
                   className={`w-full h-11 px-3 rounded-xl border text-sm ${
-                    appFieldErrors.idNumber ? 'border-rose-400' : 'border-slate-200'
+                    appFieldErrors.idNumberLast4 ? 'border-rose-400' : 'border-slate-200'
                   }`}
                 />
-                <FieldError message={appFieldErrors.idNumber} />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Enter only the last 4 digits of your ID (never your full ID number).
+                </p>
+                <FieldError message={appFieldErrors.idNumberLast4} />
+              </div>
+
+              <div>
+                <input
+                  type="text"
+                  value={appForm.areasOfOperation}
+                  onChange={(e) => setAppForm({ ...appForm, areasOfOperation: e.target.value })}
+                  placeholder="Areas of Operation (e.g. Lekki, Ikoyi, Yaba)"
+                  className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#0509F9]"
+                />
+              </div>
+
+              <div>
+                <input
+                  type="text"
+                  value={appForm.propertiesManaged}
+                  onChange={(e) =>
+                    setAppForm({
+                      ...appForm,
+                      propertiesManaged: sanitizeNumericInput(e.target.value),
+                    })
+                  }
+                  placeholder="Estimated Properties Managed (e.g. 2)"
+                  className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#0509F9]"
+                />
               </div>
 
               <div className="sm:col-span-2">
@@ -546,7 +684,7 @@ export const PartnerPage: React.FC = () => {
                     setAppForm({ ...appForm, residentialAddress: e.target.value });
                     clearAppFieldError('residentialAddress');
                   }}
-                  placeholder="Residential Address & Areas of Operation *"
+                  placeholder="Residential Address *"
                   className={`w-full h-11 px-3 rounded-xl border text-sm ${
                     appFieldErrors.residentialAddress ? 'border-rose-400' : 'border-slate-200'
                   }`}
@@ -598,7 +736,11 @@ export const PartnerPage: React.FC = () => {
               transition={SPRING_TACTILE}
               className="w-full h-11 rounded-full bg-[#0509F9] text-white text-sm font-semibold hover:bg-[#0407d4] disabled:opacity-60 transition-colors cursor-pointer"
             >
-              {appSubmitting ? 'Submitting...' : 'Continue'}
+              {appSubmitting
+                ? 'Submitting...'
+                : partnerStatus === 'Rejected' && isResubmitting
+                ? 'Resubmit Application'
+                : 'Continue'}
             </motion.button>
           </form>
 
@@ -637,16 +779,22 @@ export const PartnerPage: React.FC = () => {
               : 'Partner Application Pending Administrative Review'}
           </h2>
           <p className="text-sm text-slate-600 leading-relaxed">
-            Your application as a <strong>{partnerRole || 'Property Partner'}</strong> has entered our verification queue. Property submission privileges remain locked until an authorised Syntonía administrator verifies your documents and telephone number.
+            Your application as a <strong>{partnerRole || 'Property Partner'}</strong> has entered our verification queue. Property submission privileges remain locked until an authorised Syntonía administrator verifies your details and telephone number.
           </p>
-          <p className="text-xs text-slate-500">
-            Switch to <strong>Approved</strong> in the Demo Verification State Preview above to explore the full Partner Workspace.
-          </p>
+          {!supabaseActive ? (
+            <p className="text-xs text-slate-500">
+              Switch to <strong>Approved</strong> in the Demo Verification State Preview above to explore the full Partner Workspace.
+            </p>
+          ) : (
+            <p className="text-xs text-slate-500">
+              Once an authorised administrator approves your application, your Partner Space access will activate automatically.
+            </p>
+          )}
         </section>
       )}
 
       {/* State 2B: Rejected Application */}
-      {partnerStatus === 'Rejected' && (
+      {partnerStatus === 'Rejected' && !isResubmitting && (
         <section className="bg-white border border-rose-200 rounded-2xl p-6 sm:p-8 max-w-2xl space-y-4">
           <div className="w-12 h-12 rounded-2xl bg-rose-50 text-rose-700 flex items-center justify-center">
             <AlertTriangle className="w-6 h-6" />
@@ -655,14 +803,21 @@ export const PartnerPage: React.FC = () => {
             Partner Application Needs Corrections
           </h2>
           <p className="text-sm text-slate-600 leading-relaxed">
-            Your previous partner verification submission was declined. Review your direct relationship details and identification documents before resubmitting.
+            Your previous partner verification submission was declined. Review your direct relationship details and identification summary before resubmitting.
           </p>
+          {partnerRejectionReason && (
+            <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800">
+              <p className="font-semibold">Reviewer Note</p>
+              <p className="mt-1">{partnerRejectionReason}</p>
+            </div>
+          )}
           <button
             type="button"
-            onClick={() => void setDemoPartnerStatus('Not Applied', partnerRole || 'Landlord')}
-            className="px-4 py-2 rounded-full bg-[#0509F9] text-white text-xs font-semibold hover:bg-[#0407d4] cursor-pointer"
+            disabled={loadingExistingApp}
+            onClick={() => void handleStartResubmit()}
+            className="px-4 py-2 rounded-full bg-[#0509F9] text-white text-xs font-semibold hover:bg-[#0407d4] disabled:opacity-60 cursor-pointer"
           >
-            Update &amp; Resubmit Application
+            {loadingExistingApp ? 'Loading Application...' : 'Update & Resubmit Application'}
           </button>
         </section>
       )}

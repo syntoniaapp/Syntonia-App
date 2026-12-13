@@ -27,7 +27,7 @@ import { useNavigationHistory } from '../context/NavigationHistoryContext';
 export const AppShell: React.FC = () => {
   const {
     user,
-    accountType,
+    isVerifiedAdmin,
     isDemoAuthenticated,
     partnerStatus,
     unreadMessagesCount,
@@ -39,7 +39,7 @@ export const AppShell: React.FC = () => {
   const location = useLocation();
   const { lastNavigationType } = useNavigationHistory();
   const isApprovedPartner = partnerStatus === 'Approved';
-  const isAdmin = accountType === 'admin';
+  const isAdmin = isVerifiedAdmin;
   const isHome = location.pathname === '/';
   const isPropertyDetail = /^\/properties\/[^/]+$/.test(location.pathname);
   const showShellBackButton = !isHome && !isPropertyDetail;

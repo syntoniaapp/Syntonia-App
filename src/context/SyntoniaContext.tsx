@@ -27,6 +27,7 @@ import {
   PartnerRole,
   PartnerVerificationStatus,
   PreferredContactMethod,
+  PropertyCategoryOption,
   PropertyListing,
   PropertyRequestCurrency,
   PropertyRequestPeriod,
@@ -41,10 +42,30 @@ import {
 } from '../types/syntonia';
 import { supabase } from '../lib/supabase';
 import {
+  canAccessAdminDashboard,
   fetchCurrentSupabaseUser,
   isSupabaseAuthConfigured,
   signOutSupabase,
 } from '../services/authService';
+import {
+  fetchEligibleCommunityAccounts,
+  fetchFollowedProfileIds,
+} from '../services/onboardingService';
+import {
+  fetchApprovedAvailableProperties,
+  fetchPropertyCategories,
+} from '../services/propertyService';
+import {
+  fetchMyPartnerApplicationStatus,
+  submitPartnerApplication as submitPartnerApplicationToSupabase,
+} from '../services/partnerService';
+
+const DEMO_PROPERTY_CATEGORIES: PropertyCategoryOption[] = [
+  { slug: 'apartments', label: 'Apartments', defaultDuration: 'per annum' },
+  { slug: 'shortlets', label: 'Shortlets', defaultDuration: 'per night' },
+  { slug: 'offices', label: 'Offices', defaultDuration: 'per annum' },
+  { slug: 'shops', label: 'Shops', defaultDuration: 'per annum' },
+];
 
 interface NewPostInput {
   content: string;
@@ -68,7 +89,7 @@ interface NewComplaintInput {
   attachments?: AdvocacyAttachment[];
 }
 
-interface NewPartnerApplication {
+export interface NewPartnerApplication {
   fullName: string;
   email: string;
   phone: string;
@@ -80,8 +101,9 @@ interface NewPartnerApplication {
   areasOfOperation: string;
   propertiesManaged: string;
   idType: string;
-  idNumber: string;
-  directRelationshipExplanation?: string;
+  idNumberLast4: string;
+  directRelationshipExplanation: string;
+  directAuthAgreed: boolean;
 }
 
 export interface NewPropertyRequestInput {
@@ -111,6 +133,7 @@ export interface HomeFeedRefreshResult {
 interface SyntoniaContextValue {
   user: UserProfileData;
   accountType: AccountType;
+  isVerifiedAdmin: boolean;
   isAuthInitialized: boolean;
   isDemoAuthenticated: boolean;
   loginDemo: (email: string) => Promise<{ ok: boolean; error?: string }>;
@@ -128,6 +151,10 @@ interface SyntoniaContextValue {
   updateProfile: (patch: Partial<UserProfileData>) => Promise<void>;
 
   properties: PropertyListing[];
+  propertyCategories: PropertyCategoryOption[];
+  propertiesLoading: boolean;
+  propertiesError: string | null;
+  propertyCategoriesError: string | null;
   savedPropertyIds: string[];
   isInitialFeedLoading: boolean;
   isRefreshingFeed: boolean;
@@ -140,6 +167,7 @@ interface SyntoniaContextValue {
   posts: SocialPost[];
   scheduledPosts: ScheduledPost[];
   suggestedAccounts: SuggestedAccount[];
+  followedAccountIds: string[];
   followedHandles: string[];
   fetchPostById: (postId: string) => Promise<SocialPost | null>;
   toggleLikePost: (postId: string) => void;
@@ -186,6 +214,7 @@ interface SyntoniaContextValue {
 
   partnerStatus: PartnerVerificationStatus;
   partnerRole: PartnerRole | null;
+  partnerRejectionReason: string | null;
   partnerSubmittedProperties: PropertyListing[];
   partnerManagedListings: PropertyListing[];
   partnerListingsLoading: boolean;
@@ -194,6 +223,7 @@ interface SyntoniaContextValue {
   partnerEnquiries: PartnerEnquiry[];
   partnerMaintenance: PartnerMaintenanceItem[];
   submitPartnerApplication: (app: NewPartnerApplication) => Promise<void>;
+  refreshPartnerApplicationStatus: () => Promise<void>;
   setDemoPartnerStatus: (status: PartnerVerificationStatus, role?: PartnerRole) => Promise<void>;
   switchDemoAccount: (
     mode: 'tenant' | 'approved-partner' | 'pending-partner' | 'admin' | 'new-onboarding',
@@ -233,16 +263,32 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [isAuthInitialized, setIsAuthInitialized] = useState<boolean>(false);
   const [isDemoAuthenticated, setIsDemoAuthenticated] = useState<boolean>(false);
 
-  const [properties, setProperties] = useState<PropertyListing[]>(DEMO_PROPERTIES);
-  const [savedPropertyIds, setSavedPropertyIds] = useState<string[]>(['prop-lekki-2bed']);
+  const supabaseActive = isSupabaseAuthConfigured();
+  const [properties, setProperties] = useState<PropertyListing[]>(() =>
+    supabaseActive ? [] : DEMO_PROPERTIES
+  );
+  const [propertyCategories, setPropertyCategories] = useState<PropertyCategoryOption[]>(() =>
+    supabaseActive ? [] : DEMO_PROPERTY_CATEGORIES
+  );
+  const [propertiesLoading, setPropertiesLoading] = useState<boolean>(() => supabaseActive);
+  const [propertiesError, setPropertiesError] = useState<string | null>(null);
+  const [propertyCategoriesError, setPropertyCategoriesError] = useState<string | null>(null);
+  const [savedPropertyIds, setSavedPropertyIds] = useState<string[]>(() =>
+    supabaseActive ? [] : ['prop-lekki-2bed']
+  );
   const [partnerSubmittedProperties, setPartnerSubmittedProperties] = useState<PropertyListing[]>([]);
   const [isInitialFeedLoading, setIsInitialFeedLoading] = useState<boolean>(true);
   const [isRefreshingFeed, setIsRefreshingFeed] = useState<boolean>(false);
 
   const [posts, setPosts] = useState<SocialPost[]>(DEMO_POSTS);
   const [scheduledPosts, setScheduledPosts] = useState<ScheduledPost[]>([]);
-  const [suggestedAccounts, setSuggestedAccounts] = useState<SuggestedAccount[]>(DEMO_SUGGESTED_ACCOUNTS);
-  const [followedHandles, setFollowedHandles] = useState<string[]>(['syntonia']);
+  const [suggestedAccounts, setSuggestedAccounts] = useState<SuggestedAccount[]>(() =>
+    isSupabaseAuthConfigured() ? [] : DEMO_SUGGESTED_ACCOUNTS
+  );
+  const [followedAccountIds, setFollowedAccountIds] = useState<string[]>([]);
+  const [followedHandles, setFollowedHandles] = useState<string[]>(() =>
+    isSupabaseAuthConfigured() ? [] : ['syntonia']
+  );
 
   const [myPropertyRequests, setMyPropertyRequests] = useState<PropertyRequestRecord[]>([]);
   const [myPropertyRequestsLoading, setMyPropertyRequestsLoading] = useState(false);
@@ -252,6 +298,7 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const [partnerStatus, setPartnerStatus] = useState<PartnerVerificationStatus>('Not Applied');
   const [partnerRole, setPartnerRole] = useState<PartnerRole | null>(null);
+  const [partnerRejectionReason, setPartnerRejectionReason] = useState<string | null>(null);
   const [partnerManagedListings, setPartnerManagedListings] = useState<PropertyListing[]>([]);
   const [partnerListingsLoading, setPartnerListingsLoading] = useState(false);
   const [partnerListingsError, setPartnerListingsError] = useState<string | null>(null);
@@ -282,6 +329,54 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, []);
 
   const refreshFollowHandles = useCallback(async () => {
+    if (isSupabaseAuthConfigured() && supabase) {
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        const uid = sessionData.session?.user?.id;
+        if (uid) {
+          const [followedRes, eligibleRes] = await Promise.all([
+            fetchFollowedProfileIds(uid),
+            fetchEligibleCommunityAccounts(uid),
+          ]);
+          const followedSet = new Set(followedRes.ids);
+          setFollowedAccountIds(followedRes.ids);
+
+          let handleKeys: string[] = [];
+          if (followedRes.ids.length > 0) {
+            const { data: followedProfiles, error: profErr } = await supabase
+              .from('profiles')
+              .select('id, username')
+              .in('id', followedRes.ids);
+            if (!profErr && Array.isArray(followedProfiles)) {
+              handleKeys = followedProfiles
+                .map((p) => (p.username ? normalizeHandleKey(p.username) : ''))
+                .filter(Boolean);
+            }
+          }
+
+          setFollowedHandles(handleKeys);
+          if (!eligibleRes.error) {
+            setSuggestedAccounts(
+              eligibleRes.accounts.map((acc) => ({
+                ...acc,
+                isFollowing: followedSet.has(acc.id),
+              }))
+            );
+          }
+          setPosts((prev) =>
+            prev.map((p) => ({
+              ...p,
+              isFollowingAuthor: handleKeys.includes(normalizeHandleKey(p.authorHandle)),
+            }))
+          );
+          return;
+        }
+      } catch {
+        // Keep current follow state if transient error occurs
+        return;
+      }
+    }
+
     try {
       const res = await fetch('/api/users/following/handles', { credentials: 'include' });
       if (res.ok) {
@@ -294,6 +389,11 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               ...acc,
               isFollowing: keys.includes(normalizeHandleKey(acc.handle)),
             }))
+          );
+          setFollowedAccountIds(
+            DEMO_SUGGESTED_ACCOUNTS.filter((acc) =>
+              keys.includes(normalizeHandleKey(acc.handle))
+            ).map((acc) => acc.id)
           );
           setPosts((prev) =>
             prev.map((p) => ({
@@ -310,6 +410,84 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const refreshHomeFeed = useCallback(async (): Promise<HomeFeedRefreshResult> => {
     setIsRefreshingFeed(true);
+
+    if (isSupabaseAuthConfigured()) {
+      setPropertiesLoading(true);
+      setPropertiesError(null);
+      try {
+        const [propsRes, catsRes, feedRes] = await Promise.all([
+          fetchApprovedAvailableProperties(),
+          fetchPropertyCategories(),
+          fetch('/api/feed/home', { credentials: 'include' })
+            .then((r) => (r.ok ? r.json() : null))
+            .catch(() => null),
+        ]);
+
+        if (catsRes.error) {
+          setPropertyCategoriesError(catsRes.error);
+        } else {
+          setPropertyCategories(catsRes.categories);
+          setPropertyCategoriesError(null);
+        }
+
+        const nextPosts: SocialPost[] =
+          feedRes && Array.isArray(feedRes.posts) ? feedRes.posts : [];
+        const prevPostMap = new Map(postsRef.current.map((p) => [p.id, p]));
+        const newPostsCount = nextPosts.filter((p) => !prevPostMap.has(p.id)).length;
+        let updatedPosts = 0;
+        for (const post of nextPosts) {
+          const prev = prevPostMap.get(post.id);
+          if (
+            prev &&
+            (prev.likes !== post.likes ||
+              prev.reposts !== post.reposts ||
+              prev.comments.length !== post.comments.length)
+          ) {
+            updatedPosts += 1;
+          }
+        }
+        if (nextPosts.length > 0) setPosts(nextPosts);
+
+        if (propsRes.error) {
+          setPropertiesError(propsRes.error);
+          throw new Error(propsRes.error);
+        }
+
+        const nextProps = propsRes.properties;
+        const prevPropMap = new Map(propertiesRef.current.map((p) => [p.id, p]));
+        const newPropertiesCount = nextProps.filter((p) => !prevPropMap.has(p.id)).length;
+        let updatedProps = 0;
+        for (const p of nextProps) {
+          const prev = prevPropMap.get(p.id);
+          if (
+            prev &&
+            (prev.availability !== p.availability ||
+              prev.priceNaira !== p.priceNaira ||
+              prev.title !== p.title)
+          ) {
+            updatedProps += 1;
+          }
+        }
+
+        setProperties(nextProps);
+        setPropertiesError(null);
+
+        const updatedCount = updatedProps + updatedPosts;
+        const hasNewContent = newPropertiesCount > 0 || newPostsCount > 0 || updatedCount > 0;
+
+        return {
+          hasNewContent,
+          newPropertiesCount,
+          newPostsCount,
+          updatedCount,
+          updatedAt: new Date().toISOString(),
+        };
+      } finally {
+        setPropertiesLoading(false);
+        setIsRefreshingFeed(false);
+      }
+    }
+
     try {
       const res = await fetch('/api/feed/home', { credentials: 'include' });
       if (!res.ok) {
@@ -422,6 +600,7 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       serverUser: UserProfileData & {
         partnerStatus?: PartnerVerificationStatus;
         partnerRole?: PartnerRole | null;
+        partnerRejectionReason?: string | null;
         accountType?: AccountType;
       }
     ) => {
@@ -443,8 +622,14 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         showLikedPostsPublicly: serverUser.showLikedPostsPublicly !== false,
         promoCodeUsed: serverUser.promoCodeUsed || 'NONE',
         accountType: serverUser.accountType || 'tenant',
+        accountStatus: serverUser.accountStatus || 'active',
+        suspendedUntil: serverUser.suspendedUntil ?? null,
         isOfficial: serverUser.isOfficial,
         interests: Array.isArray(serverUser.interests) ? serverUser.interests : [],
+        ageVerified:
+          typeof serverUser.ageVerified === 'boolean'
+            ? serverUser.ageVerified
+            : !isSupabaseAuthConfigured(),
         onboardingCompleted: serverUser.onboardingCompleted !== false,
         onboardingStep: serverUser.onboardingStep || 'completed',
         authProvider: serverUser.authProvider || 'email',
@@ -452,6 +637,7 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setAccountType(serverUser.accountType || 'tenant');
       setPartnerStatus(serverUser.partnerStatus || 'Not Applied');
       setPartnerRole(serverUser.partnerRole || null);
+      setPartnerRejectionReason(serverUser.partnerRejectionReason || null);
       setIsDemoAuthenticated(true);
     },
     []
@@ -462,6 +648,7 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       nextUser: UserProfileData & {
         partnerStatus?: PartnerVerificationStatus;
         partnerRole?: PartnerRole | null;
+        partnerRejectionReason?: string | null;
       }
     ) => {
       applyServerUser(nextUser);
@@ -495,24 +682,27 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setIsInitialFeedLoading(false);
         setIsAuthInitialized(true);
       }
-    }, 2000);
+    }, 8000);
 
     const initSession = async () => {
       try {
         if (isSupabaseAuthConfigured()) {
+          const marketplacePromise = refreshHomeFeed().catch(() => {});
           const hydrated = await fetchCurrentSupabaseUser();
           if (!active) return;
           if (hydrated.user) {
             applyServerUser(hydrated.user);
+            setIsAuthInitialized(true);
             if (hydrated.user.partnerStatus === 'Approved') {
-              refreshPartnerSpaceListings();
+              void refreshPartnerSpaceListings();
             }
-            refreshFollowHandles();
-            refreshNotifications();
-            fetchMyPropertyRequests();
-            await refreshHomeFeed().catch(() => {});
+            void refreshFollowHandles();
+            void refreshNotifications();
+            void fetchMyPropertyRequests();
+            await marketplacePromise;
             return;
           }
+          await marketplacePromise;
         }
 
         const res = await fetch('/api/auth/me', { credentials: 'include' });
@@ -523,12 +713,13 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           return;
         }
         applyServerUser(data.user);
+        setIsAuthInitialized(true);
         if (data.user.partnerStatus === 'Approved') {
-          refreshPartnerSpaceListings();
+          void refreshPartnerSpaceListings();
         }
-        refreshFollowHandles();
-        refreshNotifications();
-        fetchMyPropertyRequests();
+        void refreshFollowHandles();
+        void refreshNotifications();
+        void fetchMyPropertyRequests();
         await refreshHomeFeed().catch(() => {});
       } catch {
         if (active) setIsDemoAuthenticated(false);
@@ -544,17 +735,22 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     let authSubscription: { unsubscribe: () => void } | null = null;
     if (isSupabaseAuthConfigured() && supabase) {
-      const { data } = supabase.auth.onAuthStateChange(async (event, session) => {
+      const { data } = supabase.auth.onAuthStateChange((event, session) => {
         if (!active) return;
         if (event === 'SIGNED_OUT') {
           setIsDemoAuthenticated(false);
           return;
         }
         if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') && session) {
-          const hydrated = await fetchCurrentSupabaseUser();
-          if (active && hydrated.user) {
-            applyServerUser(hydrated.user);
-          }
+          // Defer Supabase queries outside onAuthStateChange's internal auth lock
+          window.setTimeout(async () => {
+            if (!active) return;
+            const hydrated = await fetchCurrentSupabaseUser(session);
+            if (active && hydrated.user) {
+              applyServerUser(hydrated.user);
+              void refreshFollowHandles();
+            }
+          }, 0);
         }
       });
       authSubscription = data.subscription;
@@ -670,7 +866,11 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setAccountType('tenant');
     setPartnerStatus('Not Applied');
     setPartnerRole(null);
+    setPartnerRejectionReason(null);
+    setFollowedAccountIds([]);
     setFollowedHandles([]);
+    setSuggestedAccounts(isSupabaseAuthConfigured() ? [] : DEMO_SUGGESTED_ACCOUNTS);
+    setSavedPropertyIds(isSupabaseAuthConfigured() ? [] : ['prop-lekki-2bed']);
     setPartnerManagedListings([]);
     setMyPropertyRequests([]);
     setNotifications([]);
@@ -1188,12 +1388,115 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [followedHandles]
   );
 
+  const applySupabaseFollowToggle = useCallback(
+    async (uid: string, targetId: string, targetHandleKey?: string) => {
+      if (!supabase || !targetId || targetId === uid) {
+        return null;
+      }
+
+      const currentlyFollowing = followedAccountIds.includes(targetId);
+      const nextFollow = !currentlyFollowing;
+
+      setFollowedAccountIds((prev) =>
+        nextFollow ? (prev.includes(targetId) ? prev : [...prev, targetId]) : prev.filter((id) => id !== targetId)
+      );
+      if (targetHandleKey) {
+        setFollowedHandles((prev) =>
+          nextFollow
+            ? prev.includes(targetHandleKey)
+              ? prev
+              : [...prev, targetHandleKey]
+            : prev.filter((h) => h !== targetHandleKey)
+        );
+      }
+      setSuggestedAccounts((prev) =>
+        prev.map((acc) => (acc.id === targetId ? { ...acc, isFollowing: nextFollow } : acc))
+      );
+      if (targetHandleKey) {
+        setPosts((prev) =>
+          prev.map((p) =>
+            normalizeHandleKey(p.authorHandle) === targetHandleKey
+              ? { ...p, isFollowingAuthor: nextFollow }
+              : p
+          )
+        );
+      }
+      setUser((u) => ({
+        ...u,
+        followingCount: nextFollow ? u.followingCount + 1 : Math.max(0, u.followingCount - 1),
+      }));
+
+      try {
+        if (nextFollow) {
+          const { error } = await supabase
+            .from('user_follows')
+            .insert({ follower_id: uid, following_id: targetId });
+          if (error && error.code !== '23505') {
+            console.error('[Syntonía Follow] Failed to insert user_follows row:', {
+              code: error.code ?? null,
+              message: error.message,
+              details: error.details ?? null,
+            });
+            await refreshFollowHandles();
+            return { isFollowing: currentlyFollowing };
+          }
+        } else {
+          const { error } = await supabase
+            .from('user_follows')
+            .delete()
+            .eq('follower_id', uid)
+            .eq('following_id', targetId);
+          if (error) {
+            console.error('[Syntonía Follow] Failed to delete user_follows row:', {
+              code: error.code ?? null,
+              message: error.message,
+              details: error.details ?? null,
+            });
+            await refreshFollowHandles();
+            return { isFollowing: currentlyFollowing };
+          }
+        }
+        return { isFollowing: nextFollow };
+      } catch (err) {
+        console.error('[Syntonía Follow] Unexpected error toggling follow:', err);
+        await refreshFollowHandles();
+        return { isFollowing: currentlyFollowing };
+      }
+    },
+    [followedAccountIds, refreshFollowHandles]
+  );
+
   const toggleFollowByUsername = useCallback(
     async (usernameOrHandle: string) => {
       const key = normalizeHandleKey(usernameOrHandle);
       if (!key || key === normalizeHandleKey(user.username)) {
         return null;
       }
+
+      if (isSupabaseAuthConfigured() && supabase) {
+        const { data: sessionData } = await supabase.auth.getSession();
+        const uid = sessionData.session?.user?.id;
+        if (uid) {
+          const localMatch = suggestedAccounts.find(
+            (acc) => normalizeHandleKey(acc.handle) === key
+          );
+          let targetId = localMatch?.id || '';
+          if (!targetId) {
+            const { data: targetProfile, error } = await supabase
+              .from('profiles')
+              .select('id')
+              .eq('username', key)
+              .maybeSingle();
+            if (error || !targetProfile?.id) {
+              console.warn('[Syntonía Follow] Could not resolve target profile for handle:', key);
+              return null;
+            }
+            targetId = targetProfile.id;
+          }
+          return applySupabaseFollowToggle(uid, targetId, key);
+        }
+      }
+
       const currentlyFollowing = followedHandles.includes(key);
       const nextFollow = !currentlyFollowing;
 
@@ -1239,11 +1542,20 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
       return { isFollowing: nextFollow };
     },
-    [followedHandles, refreshFollowHandles, user.username]
+    [applySupabaseFollowToggle, followedHandles, refreshFollowHandles, suggestedAccounts, user.username]
   );
 
   const toggleFollowAccount = async (accountId: string) => {
     const acc = suggestedAccounts.find((a) => a.id === accountId);
+    if (isSupabaseAuthConfigured() && supabase) {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (uid) {
+        const handleKey = acc ? normalizeHandleKey(acc.handle) : undefined;
+        await applySupabaseFollowToggle(uid, accountId, handleKey);
+        return;
+      }
+    }
     if (!acc) return;
     await toggleFollowByUsername(acc.handle);
   };
@@ -1332,12 +1644,57 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return created;
   };
 
+  const refreshPartnerApplicationStatus = useCallback(async () => {
+    if (!isSupabaseAuthConfigured()) {
+      return;
+    }
+    const res = await fetchMyPartnerApplicationStatus();
+    if (res.error) {
+      return;
+    }
+    setPartnerStatus(res.status);
+    setPartnerRole(res.role);
+    setPartnerRejectionReason(res.rejectionReason);
+    if (res.status === 'Approved') {
+      const hydrated = await fetchCurrentSupabaseUser();
+      if (hydrated.user) {
+        applyServerUser(hydrated.user);
+      }
+    }
+  }, [applyServerUser]);
+
   const submitPartnerApplication = async (app: NewPartnerApplication) => {
+    if (isSupabaseAuthConfigured()) {
+      const submitted = await submitPartnerApplicationToSupabase({
+        fullName: app.fullName,
+        email: app.email,
+        phone: app.phone,
+        role: app.role,
+        businessName: app.businessName,
+        yearsExperience: app.yearsExperience,
+        residentialAddress: app.residentialAddress,
+        state: app.state,
+        areasOfOperation: app.areasOfOperation,
+        propertiesManaged: app.propertiesManaged,
+        idType: app.idType,
+        idNumberLast4: app.idNumberLast4,
+        directRelationshipExplanation: app.directRelationshipExplanation,
+        directAuthAgreed: app.directAuthAgreed,
+      });
+      setPartnerRole(submitted.partnerRole);
+      setPartnerStatus(submitted.status);
+      setPartnerRejectionReason(submitted.rejectionReason);
+      return;
+    }
+
     const res = await fetch('/api/partner/apply', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'include',
-      body: JSON.stringify(app),
+      body: JSON.stringify({
+        ...app,
+        idNumber: app.idNumberLast4,
+      }),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -1345,12 +1702,17 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
     setPartnerRole(app.role);
     setPartnerStatus('Pending Review');
+    setPartnerRejectionReason(null);
   };
 
   const switchDemoAccount = async (
     mode: 'tenant' | 'approved-partner' | 'pending-partner' | 'admin' | 'new-onboarding',
     role?: PartnerRole
   ) => {
+    if (isSupabaseAuthConfigured()) {
+      return;
+    }
+
     try {
       const res = await fetch('/api/auth/switch-account', {
         method: 'POST',
@@ -1384,18 +1746,28 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setAccountType('admin');
       setPartnerStatus('Not Applied');
       setPartnerRole(null);
+      setPartnerRejectionReason(null);
+      setUser((prev) => ({
+        ...prev,
+        accountType: 'admin',
+        accountStatus: 'active',
+        ageVerified: true,
+      }));
     } else if (mode === 'approved-partner') {
       setAccountType('partner');
       setPartnerStatus('Approved');
       setPartnerRole(role || 'Landlord');
+      setPartnerRejectionReason(null);
     } else if (mode === 'pending-partner') {
       setAccountType('tenant');
       setPartnerStatus('Pending Review');
       setPartnerRole(role || 'Landlord');
+      setPartnerRejectionReason(null);
     } else if (mode === 'new-onboarding') {
       setAccountType('tenant');
       setPartnerStatus('Not Applied');
       setPartnerRole(null);
+      setPartnerRejectionReason(null);
       setUser((prev) => ({
         ...prev,
         username: '',
@@ -1408,10 +1780,14 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setAccountType('tenant');
       setPartnerStatus('Not Applied');
       setPartnerRole(null);
+      setPartnerRejectionReason(null);
     }
   };
 
   const setDemoPartnerStatus = async (status: PartnerVerificationStatus, role?: PartnerRole) => {
+    if (isSupabaseAuthConfigured()) {
+      return;
+    }
     if (status === 'Approved') {
       await switchDemoAccount('approved-partner', role || partnerRole || 'Landlord');
     } else if (status === 'Pending Review') {
@@ -1539,11 +1915,18 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const unreadNotificationsCount = notifications.filter((n) => !n.isRead).length;
   const unreadMessagesCount = conversations.reduce((acc, c) => acc + c.unreadCount, 0);
 
+  const isVerifiedAdmin = canAccessAdminDashboard({
+    isAuthenticated: isDemoAuthenticated,
+    accountType,
+    user,
+  });
+
   return (
     <SyntoniaContext.Provider
       value={{
         user,
         accountType,
+        isVerifiedAdmin,
         isAuthInitialized,
         isDemoAuthenticated,
         loginDemo,
@@ -1552,6 +1935,10 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         syncAuthUser,
         updateProfile,
         properties,
+        propertyCategories,
+        propertiesLoading,
+        propertiesError,
+        propertyCategoriesError,
         savedPropertyIds,
         isInitialFeedLoading,
         isRefreshingFeed,
@@ -1561,6 +1948,7 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         posts,
         scheduledPosts,
         suggestedAccounts,
+        followedAccountIds,
         followedHandles,
         fetchPostById,
         toggleLikePost,
@@ -1590,6 +1978,7 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         submitComplaint,
         partnerStatus,
         partnerRole,
+        partnerRejectionReason,
         partnerSubmittedProperties,
         partnerManagedListings,
         partnerListingsLoading,
@@ -1598,6 +1987,7 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         partnerEnquiries,
         partnerMaintenance,
         submitPartnerApplication,
+        refreshPartnerApplicationStatus,
         setDemoPartnerStatus,
         switchDemoAccount,
         refreshPartnerSpaceListings,

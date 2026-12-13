@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Navigate, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -51,12 +51,15 @@ import {
 } from '../data/communityData';
 import {
   checkUsernameAvailability,
+  fetchEligibleCommunityAccounts,
+  fetchFollowedProfileIds,
+  isValidUuid,
   rankSuggestedAccountsByInterests,
   readValidatedAvatarFile,
   renderCroppedAvatarDataUrl,
   validateUsernameFormat,
 } from '../services/onboardingService';
-import { OnboardingStep } from '../types/syntonia';
+import { OnboardingStep, SuggestedAccount } from '../types/syntonia';
 import { supabase } from '../lib/supabase';
 import { fetchCurrentSupabaseUser, isSupabaseAuthConfigured } from '../services/authService';
 import { uploadMediaWithProgress } from '../services/mediaService';
@@ -144,6 +147,7 @@ export const OnboardingPage: React.FC = () => {
   const prefersReduced = useReducedMotion();
   const {
     user,
+    followedAccountIds,
     followedHandles,
     syncAuthUser,
     logoutDemo,
@@ -201,10 +205,13 @@ export const OnboardingPage: React.FC = () => {
   );
   const [interestsSaving, setInterestsSaving] = useState(false);
 
-  // Step 4: Community follow selections
-  const [selectedHandles, setSelectedHandles] = useState<string[]>(() =>
-    followedHandles.map((h) => h.replace(/^@+/, '').toLowerCase())
+  // Step 4: Community follow selections (stored as profile UUIDs)
+  const [communityAccounts, setCommunityAccounts] = useState<SuggestedAccount[]>(() =>
+    isSupabaseAuthConfigured() ? [] : DEMO_SUGGESTED_ACCOUNTS
   );
+  const [communityLoading, setCommunityLoading] = useState(false);
+  const [communityLoadError, setCommunityLoadError] = useState<string | null>(null);
+  const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([]);
   const [communitySaving, setCommunitySaving] = useState(false);
 
   useEffect(() => {
@@ -322,9 +329,80 @@ export const OnboardingPage: React.FC = () => {
     };
   }, [cameraModalOpen]);
 
+  const demoFollowedRef = useRef({ followedAccountIds, followedHandles });
+  demoFollowedRef.current = { followedAccountIds, followedHandles };
+
+  const loadCommunityProfiles = useCallback(async () => {
+    setCommunityLoading(true);
+    setCommunityLoadError(null);
+    try {
+      const uid = await hasActiveSupabaseSession();
+      if (uid && supabase) {
+        const [eligibleRes, followedRes] = await Promise.all([
+          fetchEligibleCommunityAccounts(uid),
+          fetchFollowedProfileIds(uid),
+        ]);
+
+        if (eligibleRes.error) {
+          setCommunityAccounts([]);
+          setCommunityLoadError(
+            `${eligibleRes.error} You can retry loading accounts or finish onboarding without following anyone.`
+          );
+          return;
+        }
+
+        if (followedRes.error) {
+          setStepError(
+            `Unable to check existing follow relationships: ${followedRes.error}`
+          );
+        }
+
+        const eligibleIds = new Set(eligibleRes.accounts.map((acc) => acc.id));
+        const validExistingIds = followedRes.ids.filter((id) => eligibleIds.has(id));
+        setCommunityAccounts(eligibleRes.accounts);
+        setSelectedAccountIds((prev) => {
+          const retained = prev.filter((id) => eligibleIds.has(id));
+          return Array.from(new Set([...retained, ...validExistingIds]));
+        });
+        return;
+      }
+
+      if (isSupabaseAuthConfigured()) {
+        setCommunityAccounts([]);
+        setCommunityLoadError(
+          'Your authentication session could not be verified. Please log in again or finish onboarding.'
+        );
+        return;
+      }
+
+      // Express preview fallback when Supabase Auth is not configured
+      const { followedAccountIds: demoIdsState, followedHandles: demoHandlesState } =
+        demoFollowedRef.current;
+      setCommunityAccounts(DEMO_SUGGESTED_ACCOUNTS);
+      const demoIds = DEMO_SUGGESTED_ACCOUNTS.filter(
+        (acc) =>
+          demoIdsState.includes(acc.id) ||
+          demoHandlesState.includes(acc.handle.replace(/^@+/, '').toLowerCase())
+      ).map((acc) => acc.id);
+      setSelectedAccountIds((prev) => Array.from(new Set([...prev, ...demoIds])));
+    } catch {
+      setCommunityAccounts([]);
+      setCommunityLoadError(
+        'Unable to load community profiles right now. You can retry or continue without following anyone.'
+      );
+    } finally {
+      setCommunityLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (currentStep !== 'community') return;
+    void loadCommunityProfiles();
+  }, [currentStep, loadCommunityProfiles]);
+
   const rankedCommunityAccounts = useMemo(
-    () => rankSuggestedAccountsByInterests(DEMO_SUGGESTED_ACCOUNTS, selectedInterests),
-    [selectedInterests]
+    () => rankSuggestedAccountsByInterests(communityAccounts, selectedInterests),
+    [communityAccounts, selectedInterests]
   );
 
   // Route guards
@@ -714,43 +792,147 @@ export const OnboardingPage: React.FC = () => {
   };
 
   // Step 4 Community handlers
-  const toggleFollowSelection = (handle: string) => {
-    const key = handle.replace(/^@+/, '').toLowerCase();
-    setSelectedHandles((prev) =>
-      prev.includes(key) ? prev.filter((item) => item !== key) : [...prev, key]
+  const toggleFollowSelection = (profileId: string) => {
+    if (!profileId || profileId === user.id) return;
+    setStepError(null);
+    setSelectedAccountIds((prev) =>
+      prev.includes(profileId)
+        ? prev.filter((id) => id !== profileId)
+        : [...prev, profileId]
     );
   };
 
   const handleCompleteOnboarding = async () => {
-    if (communitySaving) return;
+    if (communitySaving || communityLoading) return;
     setStepError(null);
     setCommunitySaving(true);
     try {
       const uid = await hasActiveSupabaseSession();
       if (uid && supabase) {
-        const cleanHandles = selectedHandles
-          .map((h) => h.replace(/^@+/, '').toLowerCase())
-          .filter(Boolean);
+        const rawSelectedIds = Array.from(new Set(selectedAccountIds));
+        const invalidOrSelfIds = rawSelectedIds.filter(
+          (id) => !isValidUuid(id) || id === uid
+        );
+        if (invalidOrSelfIds.length > 0) {
+          setSelectedAccountIds((prev) =>
+            prev.filter((id) => isValidUuid(id) && id !== uid)
+          );
+          setStepError(
+            'One or more invalid profile selections were removed. Please review your selections and try again.'
+          );
+          return;
+        }
 
-        if (cleanHandles.length > 0) {
-          const { data: targets } = await supabase
+        const uniqueTargetIds = rawSelectedIds;
+
+        if (uniqueTargetIds.length > 0) {
+          const { data: verifiedTargets, error: verifyErr } = await supabase
             .from('profiles')
-            .select('id, username')
-            .in('username', cleanHandles);
+            .select('id, username, account_status, age_verified, onboarding_completed')
+            .in('id', uniqueTargetIds);
 
-          if (Array.isArray(targets) && targets.length > 0) {
-            const followRows = targets
-              .filter((t) => t.id && t.id !== uid)
-              .map((t) => ({ follower_id: uid, following_id: t.id }));
-            if (followRows.length > 0) {
-              await supabase
-                .from('user_follows')
-                .upsert(followRows, { onConflict: 'follower_id,following_id', ignoreDuplicates: true });
+          if (verifyErr) {
+            console.error('[Syntonía Onboarding] Failed to verify selected community profiles:', {
+              code: verifyErr.code ?? null,
+              message: verifyErr.message,
+              details: verifyErr.details ?? null,
+              hint: verifyErr.hint ?? null,
+            });
+            setStepError(
+              `Unable to verify selected community accounts (${verifyErr.code || 'ERROR'}): ${verifyErr.message}`
+            );
+            return;
+          }
+
+          const eligibleIdSet = new Set(
+            (verifiedTargets || [])
+              .filter(
+                (row) =>
+                  Boolean(row.id) &&
+                  row.id !== uid &&
+                  typeof row.username === 'string' &&
+                  row.username.trim().length > 0 &&
+                  row.account_status === 'active' &&
+                  row.age_verified === true &&
+                  row.onboarding_completed === true
+              )
+              .map((row) => row.id)
+          );
+
+          const unresolvedIds = uniqueTargetIds.filter((id) => !eligibleIdSet.has(id));
+          if (unresolvedIds.length > 0) {
+            setSelectedAccountIds((prev) => prev.filter((id) => eligibleIdSet.has(id)));
+            setCommunityAccounts((prev) => prev.filter((acc) => eligibleIdSet.has(acc.id)));
+            setStepError(
+              unresolvedIds.length === 1
+                ? 'One selected account could not be resolved or is no longer eligible to follow. It has been removed from your selection—please review and try again.'
+                : `${unresolvedIds.length} selected accounts could not be resolved or are no longer eligible to follow. They have been removed from your selection—please review and try again.`
+            );
+            return;
+          }
+
+          const { data: existingFollows, error: existingErr } = await supabase
+            .from('user_follows')
+            .select('following_id')
+            .eq('follower_id', uid)
+            .in('following_id', uniqueTargetIds);
+
+          if (existingErr) {
+            console.error('[Syntonía Onboarding] Failed to check existing follows:', {
+              code: existingErr.code ?? null,
+              message: existingErr.message,
+              details: existingErr.details ?? null,
+              hint: existingErr.hint ?? null,
+            });
+            setStepError(
+              `Unable to check existing follow relationships (${existingErr.code || 'ERROR'}): ${existingErr.message}`
+            );
+            return;
+          }
+
+          const alreadyFollowingSet = new Set(
+            (existingFollows || []).map((row) => row.following_id)
+          );
+          const followRowsToInsert = uniqueTargetIds
+            .filter((targetId) => targetId !== uid && !alreadyFollowingSet.has(targetId))
+            .map((targetId) => ({
+              follower_id: uid,
+              following_id: targetId,
+            }));
+
+          if (followRowsToInsert.length > 0) {
+            const { data: insertedRows, error: followInsertErr } = await supabase
+              .from('user_follows')
+              .insert(followRowsToInsert)
+              .select('following_id');
+
+            if (followInsertErr) {
+              console.error('[Syntonía Onboarding] Failed to insert user_follows:', {
+                code: followInsertErr.code ?? null,
+                message: followInsertErr.message,
+                details: followInsertErr.details ?? null,
+                hint: followInsertErr.hint ?? null,
+              });
+              setStepError(
+                `Unable to save your community follows (${followInsertErr.code || 'ERROR'}): ${followInsertErr.message}`
+              );
+              return;
+            }
+
+            if (!insertedRows || insertedRows.length < followRowsToInsert.length) {
+              console.error('[Syntonía Onboarding] Incomplete user_follows insert confirmation:', {
+                expectedCount: followRowsToInsert.length,
+                insertedCount: insertedRows?.length ?? 0,
+              });
+              setStepError(
+                'Not all follow relationships could be confirmed. Please try again.'
+              );
+              return;
             }
           }
         }
 
-        const { error } = await supabase
+        const { error: profileErr } = await supabase
           .from('profiles')
           .update({
             onboarding_completed: true,
@@ -758,25 +940,50 @@ export const OnboardingPage: React.FC = () => {
           })
           .eq('id', uid);
 
-        if (error) {
-          setStepError(error.message || 'Unable to complete onboarding.');
+        if (profileErr) {
+          console.error('[Syntonía Onboarding] Failed to complete profile onboarding:', {
+            code: profileErr.code ?? null,
+            message: profileErr.message,
+            details: profileErr.details ?? null,
+            hint: profileErr.hint ?? null,
+          });
+          setStepError(
+            `Unable to complete onboarding (${profileErr.code || 'ERROR'}): ${profileErr.message}`
+          );
           return;
         }
 
         const hydrated = await fetchCurrentSupabaseUser();
-        if (hydrated.user) {
-          await syncAuthUser(hydrated.user);
+        if (!hydrated.user) {
+          setStepError(
+            hydrated.diagnosticError ||
+              'Onboarding saved, but your profile could not be refreshed. Please reload and try again.'
+          );
+          return;
         }
+        await syncAuthUser(hydrated.user);
         navigate('/', { replace: true });
         return;
       }
+
+      if (isSupabaseAuthConfigured()) {
+        setStepError(
+          'Your Supabase session expired. Please log in again to finish onboarding.'
+        );
+        return;
+      }
+
+      const followedHandlesForDemo = communityAccounts
+        .filter((acc) => selectedAccountIds.includes(acc.id))
+        .map((acc) => acc.handle.replace(/^@+/, '').toLowerCase())
+        .filter(Boolean);
 
       const res = await fetch('/api/auth/onboarding/complete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
         body: JSON.stringify({
-          followedHandles: selectedHandles,
+          followedHandles: followedHandlesForDemo,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -788,7 +995,8 @@ export const OnboardingPage: React.FC = () => {
         await syncAuthUser(data.user);
       }
       navigate('/', { replace: true });
-    } catch {
+    } catch (err) {
+      console.error('[Syntonía Onboarding] Unexpected completion error:', err);
       setStepError('Unable to finish setup right now. Please try again.');
     } finally {
       setCommunitySaving(false);
@@ -1375,7 +1583,7 @@ export const OnboardingPage: React.FC = () => {
                     </p>
                   </div>
                   <span className="text-xs font-semibold px-3 py-1 rounded-full bg-[#F6F7FB] text-slate-600 tabular-nums">
-                    {selectedHandles.length} following
+                    {selectedAccountIds.length} following
                   </span>
                 </div>
 
@@ -1385,76 +1593,111 @@ export const OnboardingPage: React.FC = () => {
                   </div>
                 )}
 
-                <div className="mt-6 space-y-3">
-                  {rankedCommunityAccounts.map((acc) => {
-                    const key = acc.handle.replace(/^@+/, '').toLowerCase();
-                    const isSelected = selectedHandles.includes(key);
-                    return (
-                      <div
-                        key={acc.id}
-                        className="bg-white border border-slate-200 rounded-2xl p-4 flex items-start justify-between gap-3.5 transition-colors hover:border-slate-300"
-                      >
-                        <div className="flex items-start gap-3 min-w-0">
-                          {acc.isOfficial ? (
-                            <SyntoniaAppIcon size="sm" />
-                          ) : (
-                            <div className="w-10 h-10 rounded-full bg-[#0B1238] text-white flex items-center justify-center text-xs font-bold shrink-0">
-                              {acc.initials}
-                            </div>
-                          )}
-
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <p className="text-sm font-semibold text-slate-950 truncate">
-                                {acc.name}
-                              </p>
-                              {acc.isOfficial && (
-                                <BadgeCheck className="w-4 h-4 text-[#0509F9] shrink-0" />
-                              )}
-                            </div>
-                            <p className="text-xs text-slate-500 truncate">
-                              {acc.handle}
-                              {acc.categoryLabel ? ` · ${acc.categoryLabel}` : ''}
-                            </p>
-                            <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-                              {acc.bio}
-                            </p>
-                          </div>
-                        </div>
-
-                        <motion.button
-                          type="button"
-                          whileTap={{ scale: 0.94 }}
-                          transition={SPRING_TACTILE}
-                          onClick={() => toggleFollowSelection(acc.handle)}
-                          className={`shrink-0 h-9 px-3.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-                            isSelected
-                              ? 'bg-slate-100 text-slate-800 hover:bg-slate-200'
-                              : 'bg-[#0509F9] text-white hover:bg-[#0407d4]'
-                          }`}
+                {communityLoading ? (
+                  <div className="mt-6 bg-white border border-slate-200 rounded-2xl p-6 flex items-center justify-center gap-3 text-sm text-slate-600">
+                    <Loader2 className="w-4 h-4 animate-spin text-[#0509F9]" />
+                    <span>Loading eligible community profiles...</span>
+                  </div>
+                ) : communityLoadError ? (
+                  <div className="mt-6 space-y-3">
+                    <FormFeedbackBanner type="error" message={communityLoadError} />
+                    <button
+                      type="button"
+                      onClick={() => void loadCommunityProfiles()}
+                      className="h-9 px-4 rounded-full border border-slate-200 hover:border-[#0509F9] bg-white text-xs font-semibold text-slate-800 inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5 text-[#0509F9]" />
+                      <span>Retry loading accounts</span>
+                    </button>
+                  </div>
+                ) : rankedCommunityAccounts.length === 0 ? (
+                  <div className="mt-6 bg-white border border-slate-200 rounded-2xl p-5 text-sm text-slate-600 leading-relaxed">
+                    <p className="font-semibold text-slate-900">
+                      No suggested accounts are available right now
+                    </p>
+                    <p className="mt-1 text-xs text-slate-500">
+                      There are no other eligible community profiles to follow yet. You can click{' '}
+                      <span className="font-semibold text-slate-700">Finish &amp; Continue</span>{' '}
+                      below to complete onboarding without following anyone.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="mt-6 space-y-3">
+                    {rankedCommunityAccounts.map((acc) => {
+                      const isSelected = selectedAccountIds.includes(acc.id);
+                      return (
+                        <div
+                          key={acc.id}
+                          className="bg-white border border-slate-200 rounded-2xl p-4 flex items-start justify-between gap-3.5 transition-colors hover:border-slate-300"
                         >
-                          {isSelected ? (
-                            <>
-                              <UserCheck className="w-3.5 h-3.5" />
-                              <span>Following</span>
-                            </>
-                          ) : (
-                            <>
-                              <UserPlus className="w-3.5 h-3.5" />
-                              <span>Follow</span>
-                            </>
-                          )}
-                        </motion.button>
-                      </div>
-                    );
-                  })}
-                </div>
+                          <div className="flex items-start gap-3 min-w-0">
+                            {acc.isOfficial ? (
+                              <SyntoniaAppIcon size="sm" />
+                            ) : acc.avatarUrl ? (
+                              <img
+                                src={acc.avatarUrl}
+                                alt={acc.name}
+                                className="w-10 h-10 rounded-full object-cover border border-slate-200 shrink-0"
+                              />
+                            ) : (
+                              <div className="w-10 h-10 rounded-full bg-[#0B1238] text-white flex items-center justify-center text-xs font-bold shrink-0">
+                                {acc.initials}
+                              </div>
+                            )}
+
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <p className="text-sm font-semibold text-slate-950 truncate">
+                                  {acc.name}
+                                </p>
+                                {acc.isOfficial && (
+                                  <BadgeCheck className="w-4 h-4 text-[#0509F9] shrink-0" />
+                                )}
+                              </div>
+                              <p className="text-xs text-slate-500 truncate">
+                                {acc.handle}
+                                {acc.categoryLabel ? ` · ${acc.categoryLabel}` : ''}
+                              </p>
+                              <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+                                {acc.bio}
+                              </p>
+                            </div>
+                          </div>
+
+                          <motion.button
+                            type="button"
+                            whileTap={{ scale: 0.94 }}
+                            transition={SPRING_TACTILE}
+                            onClick={() => toggleFollowSelection(acc.id)}
+                            className={`shrink-0 h-9 px-3.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                              isSelected
+                                ? 'bg-slate-100 text-slate-800 hover:bg-slate-200'
+                                : 'bg-[#0509F9] text-white hover:bg-[#0407d4]'
+                            }`}
+                          >
+                            {isSelected ? (
+                              <>
+                                <UserCheck className="w-3.5 h-3.5" />
+                                <span>Following</span>
+                              </>
+                            ) : (
+                              <>
+                                <UserPlus className="w-3.5 h-3.5" />
+                                <span>Follow</span>
+                              </>
+                            )}
+                          </motion.button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               <div className="pt-2 sticky bottom-0 bg-gradient-to-t from-white via-white to-white/80 pb-2">
                 <motion.button
                   type="button"
-                  disabled={communitySaving}
+                  disabled={communitySaving || communityLoading}
                   onClick={handleCompleteOnboarding}
                   whileTap={{ scale: 0.985 }}
                   transition={SPRING_TACTILE}

@@ -23,6 +23,7 @@ import {
 } from '../components/common/MotionPrimitives';
 import { FieldError } from '../components/common/ValidationMessage';
 import { validateFullName, validateTextRule } from '../utils/validation';
+import { isSupabaseAuthConfigured } from '../services/authService';
 
 type ProfileTab = 'posts' | 'saved-posts' | 'saved-properties' | 'settings';
 
@@ -30,6 +31,7 @@ export const ProfilePage: React.FC = () => {
   const {
     user,
     accountType,
+    isVerifiedAdmin,
     isDemoAuthenticated,
     partnerStatus,
     switchDemoAccount,
@@ -503,47 +505,49 @@ export const ProfilePage: React.FC = () => {
               Partner Status: <span className="font-semibold text-[#0509F9]">{partnerStatus}</span>
             </p>
 
-            <div className="p-3 rounded-xl bg-[#F6F7FB] border border-slate-200 space-y-2">
-              <p className="font-semibold text-slate-700">Switch Demo Account Role</p>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <button
-                  type="button"
-                  onClick={() => switchDemoAccount('tenant')}
-                  className={`py-2 px-2.5 rounded-lg font-semibold cursor-pointer active:scale-95 transition-all ${
-                    accountType === 'tenant' && partnerStatus !== 'Approved'
-                      ? 'bg-[#0509F9] text-white'
-                      : 'bg-white border border-slate-200 text-slate-700'
-                  }`}
-                >
-                  Ordinary User
-                </button>
-                <button
-                  type="button"
-                  onClick={() => switchDemoAccount('approved-partner', 'Landlord')}
-                  className={`py-2 px-2.5 rounded-lg font-semibold cursor-pointer active:scale-95 transition-all ${
-                    partnerStatus === 'Approved'
-                      ? 'bg-[#0509F9] text-white'
-                      : 'bg-white border border-slate-200 text-slate-700'
-                  }`}
-                >
-                  Approved Partner
-                </button>
-                <button
-                  type="button"
-                  onClick={() => switchDemoAccount('admin')}
-                  className={`py-2 px-2.5 rounded-lg font-semibold cursor-pointer active:scale-95 transition-all ${
-                    accountType === 'admin'
-                      ? 'bg-[#0509F9] text-white'
-                      : 'bg-white border border-slate-200 text-slate-700'
-                  }`}
-                >
-                  Syntonía Admin
-                </button>
+            {!isSupabaseAuthConfigured() && (
+              <div className="p-3 rounded-xl bg-[#F6F7FB] border border-slate-200 space-y-2">
+                <p className="font-semibold text-slate-700">Switch Demo Account Role</p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => switchDemoAccount('tenant')}
+                    className={`py-2 px-2.5 rounded-lg font-semibold cursor-pointer active:scale-95 transition-all ${
+                      accountType === 'tenant' && partnerStatus !== 'Approved'
+                        ? 'bg-[#0509F9] text-white'
+                        : 'bg-white border border-slate-200 text-slate-700'
+                    }`}
+                  >
+                    Ordinary User
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => switchDemoAccount('approved-partner', 'Landlord')}
+                    className={`py-2 px-2.5 rounded-lg font-semibold cursor-pointer active:scale-95 transition-all ${
+                      partnerStatus === 'Approved'
+                        ? 'bg-[#0509F9] text-white'
+                        : 'bg-white border border-slate-200 text-slate-700'
+                    }`}
+                  >
+                    Approved Partner
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => switchDemoAccount('admin')}
+                    className={`py-2 px-2.5 rounded-lg font-semibold cursor-pointer active:scale-95 transition-all ${
+                      accountType === 'admin'
+                        ? 'bg-[#0509F9] text-white'
+                        : 'bg-white border border-slate-200 text-slate-700'
+                    }`}
+                  >
+                    Syntonía Admin
+                  </button>
+                </div>
               </div>
-            </div>
+            )}
 
             <div className="space-y-2.5 pt-1">
-              {accountType === 'admin' && (
+              {isVerifiedAdmin && (
                 <Link
                   to="/admin"
                   className="flex items-center justify-center gap-1.5 w-full text-center py-2.5 px-4 rounded-full bg-[#0B1238] font-semibold text-white hover:bg-slate-800"

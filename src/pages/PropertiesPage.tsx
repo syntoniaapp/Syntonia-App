@@ -1,42 +1,70 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { motion } from 'motion/react';
 import {
+  AlertCircle,
   Building2,
   ClipboardList,
   FilePlus2,
+  RefreshCw,
   RotateCcw,
   Search,
   SlidersHorizontal,
 } from 'lucide-react';
 import { useSyntonia } from '../context/SyntoniaContext';
-import { PropertyCategory } from '../types/syntonia';
+import { FurnishingStatus, PropertyCategory, PropertyListing } from '../types/syntonia';
 import { PropertyCard } from '../components/properties/PropertyCard';
 import { PropertyRequestModal } from '../components/properties/PropertyRequestModal';
-import { CollapsePanel, EASE_SMOOTH, SPRING_TACTILE } from '../components/common/MotionPrimitives';
+import {
+  CollapsePanel,
+  EASE_SMOOTH,
+  FormFeedbackBanner,
+  SPRING_TACTILE,
+} from '../components/common/MotionPrimitives';
 import { PropertyCardSkeleton } from '../components/common/Skeletons';
+import { isSupabaseAuthConfigured } from '../services/authService';
+import { fetchApprovedAvailableProperties } from '../services/propertyService';
+import { NIGERIAN_STATES } from '../utils/format';
 
-const CATEGORY_TABS: { id: 'all' | PropertyCategory; label: string }[] = [
-  { id: 'all', label: 'All' },
-  { id: 'apartments', label: 'Apartments' },
-  { id: 'shortlets', label: 'Shortlets' },
-  { id: 'offices', label: 'Offices' },
-  { id: 'shops', label: 'Shops' },
-];
+const KNOWN_CATEGORY_SLUGS: PropertyCategory[] = ['apartments', 'shortlets', 'offices', 'shops'];
 
 type PriceRangeKey = 'any' | '0-200000' | '200000-2000000' | '2000000-5000000' | '5000000+';
 
+function getPriceBounds(range: PriceRangeKey): { minPrice?: number; maxPrice?: number } {
+  if (range === '0-200000') return { minPrice: 0, maxPrice: 200000 };
+  if (range === '200000-2000000') return { minPrice: 200000, maxPrice: 2000000 };
+  if (range === '2000000-5000000') return { minPrice: 2000000, maxPrice: 5000000 };
+  if (range === '5000000+') return { minPrice: 5000000 };
+  return {};
+}
+
 export const PropertiesPage: React.FC = () => {
-  const { properties, myPropertyRequests, isInitialFeedLoading } = useSyntonia();
+  const {
+    properties,
+    propertyCategories,
+    propertyCategoriesError,
+    myPropertyRequests,
+    isInitialFeedLoading,
+    refreshHomeFeed,
+  } = useSyntonia();
   const [searchParams, setSearchParams] = useSearchParams();
+  const supabaseActive = isSupabaseAuthConfigured();
+
+  const categoryTabs = useMemo(() => {
+    const dynamicTabs: { id: 'all' | PropertyCategory; label: string }[] = [
+      { id: 'all', label: 'All' },
+      ...propertyCategories.map((cat) => ({ id: cat.slug, label: cat.label })),
+    ];
+    return dynamicTabs;
+  }, [propertyCategories]);
 
   const paramCat = searchParams.get('cat') as 'all' | PropertyCategory | null;
   const category: 'all' | PropertyCategory =
-    paramCat && CATEGORY_TABS.some((t) => t.id === paramCat) ? paramCat : 'all';
+    paramCat && KNOWN_CATEGORY_SLUGS.includes(paramCat as PropertyCategory) ? paramCat : 'all';
   const locationQuery = searchParams.get('q') || '';
   const stateFilter = searchParams.get('state') || 'All';
   const bedroomsFilter = searchParams.get('beds') || 'any';
-  const furnishingFilter = searchParams.get('furnishing') || 'All';
+  const furnishingFilter = (searchParams.get('furnishing') || 'All') as 'All' | FurnishingStatus;
   const paramPrice = searchParams.get('price') as PriceRangeKey | null;
   const priceRange: PriceRangeKey =
     paramPrice && ['0-200000', '200000-2000000', '2000000-5000000', '5000000+'].includes(paramPrice)
@@ -55,6 +83,67 @@ export const PropertiesPage: React.FC = () => {
   const showAdvanced = searchParams.get('adv') === '1';
   const [showRequestModal, setShowRequestModal] = useState(false);
 
+  const [debouncedSearch, setDebouncedSearch] = useState(locationQuery);
+  const [supabaseListings, setSupabaseListings] = useState<PropertyListing[]>([]);
+  const [supabaseLoading, setSupabaseLoading] = useState<boolean>(supabaseActive);
+  const [supabaseError, setSupabaseError] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(locationQuery);
+    }, 240);
+    return () => window.clearTimeout(timer);
+  }, [locationQuery]);
+
+  useEffect(() => {
+    if (!supabaseActive) return;
+
+    let cancelled = false;
+    const load = async () => {
+      setSupabaseLoading(true);
+      setSupabaseError(null);
+      const { minPrice, maxPrice } = getPriceBounds(priceRange);
+      const minBedrooms = bedroomsFilter !== 'any' ? Number(bedroomsFilter) : undefined;
+
+      const res = await fetchApprovedAvailableProperties({
+        category,
+        search: debouncedSearch,
+        state: stateFilter,
+        furnishing: furnishingFilter,
+        minBedrooms,
+        minPrice,
+        maxPrice,
+        sortBy,
+      });
+
+      if (cancelled) return;
+      if (res.error) {
+        setSupabaseError(res.error);
+        setSupabaseListings([]);
+      } else {
+        setSupabaseListings(res.properties);
+        setSupabaseError(null);
+      }
+      setSupabaseLoading(false);
+    };
+
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    bedroomsFilter,
+    category,
+    debouncedSearch,
+    furnishingFilter,
+    priceRange,
+    reloadNonce,
+    sortBy,
+    stateFilter,
+    supabaseActive,
+  ]);
+
   const updateParam = (key: string, value: string, defaultValue = '') => {
     const nextParams = new URLSearchParams(searchParams);
     if (!value || value === defaultValue) {
@@ -65,15 +154,19 @@ export const PropertiesPage: React.FC = () => {
     setSearchParams(nextParams, { replace: true });
   };
 
-  const approvedListings = useMemo(
-    () => properties.filter((p) => p.approvalStatus === 'Approved'),
+  const approvedAvailableDemoListings = useMemo(
+    () =>
+      properties.filter(
+        (p) => p.approvalStatus === 'Approved' && p.availability === 'Available'
+      ),
     [properties]
   );
 
-  const filtered = useMemo(() => {
+  const demoFiltered = useMemo(() => {
+    if (supabaseActive) return [];
     const q = locationQuery.trim().toLowerCase();
 
-    const list = approvedListings.filter((item) => {
+    const list = approvedAvailableDemoListings.filter((item) => {
       if (category !== 'all' && item.category !== category) return false;
       if (stateFilter !== 'All' && item.state !== stateFilter) return false;
       if (furnishingFilter !== 'All' && item.furnishing !== furnishingFilter) return false;
@@ -104,7 +197,46 @@ export const PropertiesPage: React.FC = () => {
       }
       return b.createdAt.localeCompare(a.createdAt);
     });
-  }, [approvedListings, bedroomsFilter, category, furnishingFilter, locationQuery, priceRange, sortBy, stateFilter]);
+  }, [
+    approvedAvailableDemoListings,
+    bedroomsFilter,
+    category,
+    furnishingFilter,
+    locationQuery,
+    priceRange,
+    sortBy,
+    stateFilter,
+    supabaseActive,
+  ]);
+
+  const filtered = useMemo(() => {
+    const source = supabaseActive ? supabaseListings : demoFiltered;
+    return source.filter(
+      (item) => item.approvalStatus === 'Approved' && item.availability === 'Available'
+    );
+  }, [demoFiltered, supabaseActive, supabaseListings]);
+
+  const availableStateOptions = useMemo(() => {
+    const base = supabaseActive
+      ? NIGERIAN_STATES
+      : ['Lagos', 'FCT Abuja', 'Ogun'];
+    const extras = (supabaseActive ? supabaseListings : approvedAvailableDemoListings)
+      .map((p) => p.state)
+      .filter(Boolean);
+    return Array.from(new Set([...base, ...extras]));
+  }, [approvedAvailableDemoListings, supabaseActive, supabaseListings]);
+
+  const hasActiveFilters =
+    category !== 'all' ||
+    Boolean(locationQuery.trim()) ||
+    stateFilter !== 'All' ||
+    bedroomsFilter !== 'any' ||
+    furnishingFilter !== 'All' ||
+    priceRange !== 'any';
+
+  const isLoading = supabaseActive
+    ? supabaseLoading
+    : isInitialFeedLoading && approvedAvailableDemoListings.length === 0;
 
   const handleCategoryChange = (nextCat: 'all' | PropertyCategory) => {
     updateParam('cat', nextCat, 'all');
@@ -112,6 +244,15 @@ export const PropertiesPage: React.FC = () => {
 
   const resetFilters = () => {
     setSearchParams({}, { replace: true });
+  };
+
+  const handleRetry = () => {
+    if (supabaseActive) {
+      setReloadNonce((n) => n + 1);
+      if (propertyCategoriesError) {
+        void refreshHomeFeed().catch(() => {});
+      }
+    }
   };
 
   return (
@@ -172,9 +313,16 @@ export const PropertiesPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Category Pills matching UI reference */}
+      {supabaseActive && propertyCategoriesError && (
+        <FormFeedbackBanner
+          type="error"
+          message={`Property categories could not be loaded: ${propertyCategoriesError}`}
+        />
+      )}
+
+      {/* Category Pills loaded from public.property_categories */}
       <div className="flex items-center gap-2 overflow-x-auto pb-1">
-        {CATEGORY_TABS.map((tab) => {
+        {categoryTabs.map((tab) => {
           const isActive = category === tab.id;
           return (
             <button
@@ -251,7 +399,7 @@ export const PropertiesPage: React.FC = () => {
             <option value="relevance">Relevance</option>
           </select>
 
-          {(category !== 'all' || locationQuery || stateFilter !== 'All' || bedroomsFilter !== 'any' || furnishingFilter !== 'All' || priceRange !== 'any') && (
+          {hasActiveFilters && (
             <button
               type="button"
               onClick={resetFilters}
@@ -273,9 +421,11 @@ export const PropertiesPage: React.FC = () => {
                 className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white focus:outline-none focus:border-[#0509F9]"
               >
                 <option value="All">All States</option>
-                <option value="Lagos">Lagos</option>
-                <option value="FCT Abuja">FCT Abuja</option>
-                <option value="Ogun">Ogun</option>
+                {availableStateOptions.map((st) => (
+                  <option key={st} value={st}>
+                    {st}
+                  </option>
+                ))}
               </select>
             </div>
             <div>
@@ -296,12 +446,33 @@ export const PropertiesPage: React.FC = () => {
       </section>
 
       {/* 2-Column Mobile / 3-Column Desktop Grid matching UI reference */}
-      {isInitialFeedLoading && approvedListings.length === 0 ? (
+      {isLoading ? (
         <div className="grid grid-cols-2 md:grid-cols-3 gap-3.5 sm:gap-5">
           {Array.from({ length: 6 }).map((_, idx) => (
             <PropertyCardSkeleton key={idx} />
           ))}
         </div>
+      ) : supabaseActive && supabaseError ? (
+        <motion.div
+          initial={{ opacity: 0, scale: 0.98 }}
+          animate={{ opacity: 1, scale: 1 }}
+          transition={{ duration: 0.2, ease: EASE_SMOOTH }}
+          className="bg-white border border-rose-200 rounded-2xl p-8 text-center space-y-3"
+        >
+          <AlertCircle className="w-9 h-9 text-rose-500 mx-auto" />
+          <h2 className="font-display font-semibold text-base text-slate-900">
+            Unable to load property listings
+          </h2>
+          <p className="text-xs text-slate-600 max-w-md mx-auto">{supabaseError}</p>
+          <button
+            type="button"
+            onClick={handleRetry}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#0509F9] text-white text-xs font-semibold hover:bg-[#0407d4] active:scale-95 transition-transform cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Try Again</span>
+          </button>
+        </motion.div>
       ) : filtered.length > 0 ? (
         <div className="grid grid-cols-2 md:grid-cols-3 gap-3.5 sm:gap-5">
           {filtered.map((property, idx) => (
@@ -328,18 +499,32 @@ export const PropertiesPage: React.FC = () => {
         >
           <Building2 className="w-9 h-9 text-slate-300 mx-auto mb-3" />
           <h2 className="font-display font-semibold text-base text-slate-900">
-            No matching properties found
+            {hasActiveFilters
+              ? 'No matching properties found'
+              : 'No available properties right now'}
           </h2>
           <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
-            Try clearing your price ceiling or widening your search across Lagos, Abuja, or Ogun.
+            {hasActiveFilters
+              ? 'Try clearing your price ceiling or widening your search across states and categories.'
+              : 'Approved available listings will appear here once published. You can also submit a Property Request.'}
           </p>
-          <button
-            type="button"
-            onClick={resetFilters}
-            className="mt-4 px-4 py-2 rounded-full bg-[#0509F9] text-white text-xs font-semibold active:scale-95 transition-transform cursor-pointer"
-          >
-            Reset Filters
-          </button>
+          {hasActiveFilters ? (
+            <button
+              type="button"
+              onClick={resetFilters}
+              className="mt-4 px-4 py-2 rounded-full bg-[#0509F9] text-white text-xs font-semibold active:scale-95 transition-transform cursor-pointer"
+            >
+              Reset Filters
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setShowRequestModal(true)}
+              className="mt-4 px-4 py-2 rounded-full bg-[#0509F9] text-white text-xs font-semibold active:scale-95 transition-transform cursor-pointer"
+            >
+              Request a Property
+            </button>
+          )}
         </motion.div>
       )}
 
@@ -350,3 +535,4 @@ export const PropertiesPage: React.FC = () => {
     </div>
   );
 };
+

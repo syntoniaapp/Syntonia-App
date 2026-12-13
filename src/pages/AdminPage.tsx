@@ -12,6 +12,7 @@ import {
   Search,
   Send,
   ShieldCheck,
+  UserCheck,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useSyntonia } from '../context/SyntoniaContext';
@@ -28,6 +29,12 @@ import {
   SPRING_TACTILE,
 } from '../components/common/MotionPrimitives';
 import { RequestListSkeleton } from '../components/common/Skeletons';
+import { isSupabaseAuthConfigured } from '../services/authService';
+import {
+  fetchAdminPartnerApplications,
+  PartnerApplicationRecord,
+} from '../services/partnerService';
+import { AdminPartnerApplicationsPanel } from '../components/admin/AdminPartnerApplicationsPanel';
 
 const STATUS_OPTIONS: Exclude<PropertyRequestStatus, 'Cancelled'>[] = [
   'New Request',
@@ -61,11 +68,24 @@ function normalizeWhatsAppPhone(phone?: string): string {
 }
 
 export const AdminPage: React.FC = () => {
-  const { user, accountType, refreshHomeFeed, refreshNotifications } = useSyntonia();
+  const {
+    user,
+    isVerifiedAdmin,
+    refreshHomeFeed,
+    refreshNotifications,
+    refreshPartnerApplicationStatus,
+  } = useSyntonia();
   const [searchParams, setSearchParams] = useSearchParams();
   const highlightedRequestId = searchParams.get('request') || '';
+  const supabaseActive = isSupabaseAuthConfigured();
 
-  const [activeTab, setActiveTab] = useState<'requests' | 'listings'>('requests');
+  const [activeTab, setActiveTab] = useState<'applications' | 'requests' | 'listings'>(() =>
+    supabaseActive ? 'applications' : 'requests'
+  );
+  const [partnerApplications, setPartnerApplications] = useState<PartnerApplicationRecord[]>([]);
+  const [applicationsLoading, setApplicationsLoading] = useState(false);
+  const [applicationsError, setApplicationsError] = useState<string | null>(null);
+
   const [requests, setRequests] = useState<PropertyRequestRecord[]>([]);
   const [listings, setListings] = useState<PropertyListing[]>([]);
   const [loading, setLoading] = useState(false);
@@ -82,10 +102,33 @@ export const AdminPage: React.FC = () => {
   const [draftForwardId, setDraftForwardId] = useState<Record<string, string>>({});
   const [savingId, setSavingId] = useState<string | null>(null);
 
-  const isAdmin = accountType === 'admin';
+  const isAdmin = isVerifiedAdmin;
+
+  const loadPartnerApplications = useCallback(async () => {
+    if (!isAdmin || !supabaseActive) return [];
+    setApplicationsLoading(true);
+    setApplicationsError(null);
+    try {
+      const list = await fetchAdminPartnerApplications();
+      setPartnerApplications(list);
+      return list;
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Unable to load partner applications from Supabase.';
+      setApplicationsError(msg);
+      return [];
+    } finally {
+      setApplicationsLoading(false);
+    }
+  }, [isAdmin, supabaseActive]);
 
   const loadAdminData = useCallback(async () => {
     if (!isAdmin) return;
+    if (supabaseActive) {
+      await loadPartnerApplications();
+      return;
+    }
+
     setLoading(true);
     setError(null);
     try {
@@ -113,10 +156,10 @@ export const AdminPage: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [isAdmin]);
+  }, [isAdmin, supabaseActive, loadPartnerApplications]);
 
   useEffect(() => {
-    loadAdminData();
+    void loadAdminData();
   }, [loadAdminData]);
 
   const handleUpdateRequest = async (reqRecord: PropertyRequestRecord, overrideForwardId?: string) => {
@@ -284,6 +327,9 @@ export const AdminPage: React.FC = () => {
   const openRequestsCount = requests.filter(
     (r) => r.status !== 'Closed' && r.status !== 'Cancelled' && r.status !== 'Fulfilled'
   ).length;
+  const pendingApplicationsCount = partnerApplications.filter(
+    (a) => a.status === 'Pending Review'
+  ).length;
 
   return (
     <div className="space-y-5 sm:space-y-6">
@@ -308,10 +354,10 @@ export const AdminPage: React.FC = () => {
           type="button"
           whileTap={{ scale: 0.96 }}
           transition={SPRING_TACTILE}
-          onClick={() => loadAdminData()}
+          onClick={() => void loadAdminData()}
           className="inline-flex items-center gap-2 px-4 py-2 rounded-full border border-slate-200 text-xs font-semibold text-slate-700 hover:border-[#0509F9] hover:text-[#0509F9] cursor-pointer self-start sm:self-auto"
         >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`w-3.5 h-3.5 ${loading || applicationsLoading ? 'animate-spin' : ''}`} />
           <span>Refresh Queue</span>
         </motion.button>
       </section>
@@ -319,37 +365,48 @@ export const AdminPage: React.FC = () => {
       <FormFeedbackBanner type="success" message={feedback} />
       <FormFeedbackBanner type="error" message={error} />
 
-      {/* Summary Cards */}
-      <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-        <div className="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-4">
-          <p className="text-xs text-slate-500">Total Requests</p>
-          <p className="font-display font-bold text-xl text-[#0B1238] mt-1 tabular-nums">
-            {requests.length}
-          </p>
-        </div>
-        <div className="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-4">
-          <p className="text-xs text-slate-500">Active Sourcing</p>
-          <p className="font-display font-bold text-xl text-[#0509F9] mt-1 tabular-nums">
-            {openRequestsCount}
-          </p>
-        </div>
-        <div className="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-4">
-          <p className="text-xs text-slate-500">Partner Matches Received</p>
-          <p className="font-display font-bold text-xl text-emerald-700 mt-1 tabular-nums">
-            {requests.reduce((acc, r) => acc + (r.partnerResponses?.length || 0), 0)}
-          </p>
-        </div>
-        <div className="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-4">
-          <p className="text-xs text-slate-500">Listings Awaiting Approval</p>
-          <p className="font-display font-bold text-xl text-amber-700 mt-1 tabular-nums">
-            {pendingListingsCount}
-          </p>
-        </div>
-      </section>
+      {/* Summary Cards (Requests & Listings overview when not on Partner Applications tab) */}
+      {activeTab !== 'applications' && (
+        <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+          <div className="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-4">
+            <p className="text-xs text-slate-500">Total Requests</p>
+            <p className="font-display font-bold text-xl text-[#0B1238] mt-1 tabular-nums">
+              {requests.length}
+            </p>
+          </div>
+          <div className="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-4">
+            <p className="text-xs text-slate-500">Active Sourcing</p>
+            <p className="font-display font-bold text-xl text-[#0509F9] mt-1 tabular-nums">
+              {openRequestsCount}
+            </p>
+          </div>
+          <div className="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-4">
+            <p className="text-xs text-slate-500">Partner Matches Received</p>
+            <p className="font-display font-bold text-xl text-emerald-700 mt-1 tabular-nums">
+              {requests.reduce((acc, r) => acc + (r.partnerResponses?.length || 0), 0)}
+            </p>
+          </div>
+          <div className="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-4">
+            <p className="text-xs text-slate-500">Listings Awaiting Approval</p>
+            <p className="font-display font-bold text-xl text-amber-700 mt-1 tabular-nums">
+              {pendingListingsCount}
+            </p>
+          </div>
+        </section>
+      )}
 
       {/* Tabs */}
       <div className="flex flex-wrap items-center gap-2">
         {[
+          {
+            id: 'applications' as const,
+            label: supabaseActive
+              ? `Partner Applications (${partnerApplications.length}${
+                  pendingApplicationsCount > 0 ? ` · ${pendingApplicationsCount} pending` : ''
+                })`
+              : 'Partner Applications',
+            icon: UserCheck,
+          },
           {
             id: 'requests' as const,
             label: `Property Requests (${requests.length})`,
@@ -396,7 +453,32 @@ export const AdminPage: React.FC = () => {
           exit={{ opacity: 0, y: -4 }}
           transition={{ duration: 0.16, ease: EASE_SMOOTH }}
         >
-      {activeTab === 'requests' ? (
+      {activeTab === 'applications' ? (
+        <AdminPartnerApplicationsPanel
+          applications={partnerApplications}
+          loading={applicationsLoading}
+          error={applicationsError}
+          supabaseActive={supabaseActive}
+          currentUserId={user.id}
+          onRefreshQueue={loadPartnerApplications}
+          onUpdateApplicationInState={(updated) => {
+            setPartnerApplications((prev) =>
+              prev.map((item) => (item.id === updated.id ? updated : item))
+            );
+          }}
+          onSyncOwnPartnerStatus={refreshPartnerApplicationStatus}
+        />
+      ) : activeTab === 'requests' ? (
+        supabaseActive ? (
+          <section className="bg-white border border-slate-200 rounded-2xl p-6 text-center space-y-1.5">
+            <p className="font-display font-bold text-base text-[#0B1238]">
+              Property Requests Admin Migration Upcoming
+            </p>
+            <p className="text-xs text-slate-500">
+              Admin property request management in Supabase mode will be connected in a subsequent phase. Use the Partner Applications tab to review pending partner submissions.
+            </p>
+          </section>
+        ) : (
         <section className="space-y-4">
           <div className="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-4 flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
             <div className="relative flex-1">
@@ -733,7 +815,18 @@ export const AdminPage: React.FC = () => {
             </div>
           )}
         </section>
+        )
       ) : (
+        supabaseActive ? (
+          <section className="bg-white border border-slate-200 rounded-2xl p-6 text-center space-y-1.5">
+            <p className="font-display font-bold text-base text-[#0B1238]">
+              Partner Listings Admin Migration Upcoming
+            </p>
+            <p className="text-xs text-slate-500">
+              Admin property listing moderation in Supabase mode will be connected in a subsequent phase.
+            </p>
+          </section>
+        ) : (
         loading && listings.length === 0 ? (
           <RequestListSkeleton count={3} />
         ) : (
@@ -808,6 +901,7 @@ export const AdminPage: React.FC = () => {
             </motion.article>
           ))}
         </section>
+        )
         )
       )}
         </motion.div>

@@ -282,16 +282,39 @@ function resolveExtensionFromMimeOrName(mimeType: string, fileName: string): str
   }
 }
 
+export interface UploadMediaOptions {
+  /**
+   * When true, requires a configured Supabase client and an active authenticated
+   * Supabase session, blocking the legacy /api/media/upload Express fallback.
+   */
+  requireSupabaseSession?: boolean;
+  /**
+   * When true, skips generating a signed URL after uploading to a private bucket
+   * and returns the raw storage path instead.
+   */
+  skipSignedUrl?: boolean;
+}
+
 export async function uploadMediaWithProgress(
   blob: Blob,
   fileName: string,
   mimeType: string,
   kind: MediaKindKey,
-  onProgress?: (percent: number) => void
+  onProgress?: (percent: number) => void,
+  options?: UploadMediaOptions
 ): Promise<{ url: string; mimeType: string; sizeBytes: number; storagePath?: string }> {
+  const requireSupabaseSession = options?.requireSupabaseSession === true;
+  const skipSignedUrl = options?.skipSignedUrl === true;
+
   if (isSupabaseMediaConfigured() && supabase) {
-    const { data: sessionData } = await supabase.auth.getSession();
-    const uid = sessionData.session?.user?.id;
+    const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+    if (sessionError && requireSupabaseSession) {
+      throw new Error(
+        sessionError.message || 'Unable to verify active Supabase authentication session.'
+      );
+    }
+
+    const uid = sessionData.session?.access_token ? sessionData.session.user?.id : undefined;
     if (uid) {
       onProgress?.(20);
       const policy = getBucketForMediaKind(kind);
@@ -313,7 +336,7 @@ export async function uploadMediaWithProgress(
       let resolvedUrl = objectPath;
       if (policy.publicRead) {
         resolvedUrl = supabase.storage.from(policy.bucket).getPublicUrl(objectPath).data.publicUrl;
-      } else {
+      } else if (!skipSignedUrl) {
         const { data: signedData } = await supabase.storage
           .from(policy.bucket)
           .createSignedUrl(objectPath, 3600);
@@ -330,6 +353,16 @@ export async function uploadMediaWithProgress(
         storagePath: objectPath,
       };
     }
+
+    if (requireSupabaseSession) {
+      throw new Error(
+        'No active authenticated Supabase session was found. Sign in with a Supabase account before uploading.'
+      );
+    }
+  } else if (requireSupabaseSession) {
+    throw new Error(
+      'Supabase Storage is not configured. Legacy Express upload fallback is disabled for this upload.'
+    );
   }
 
   return new Promise((resolve, reject) => {

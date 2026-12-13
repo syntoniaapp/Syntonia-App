@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  AlertCircle,
   AlertTriangle,
   Bath,
   BedDouble,
@@ -16,6 +17,7 @@ import {
   Maximize2,
   MessageCircle,
   Phone,
+  RefreshCw,
   Share2,
   ShieldCheck,
   Zap,
@@ -30,15 +32,82 @@ import {
 import { ImageWithFallback } from '../components/common/ImageWithFallback';
 import { GlobalBackButton } from '../components/common/GlobalBackButton';
 import { EASE_SMOOTH, SPRING_TACTILE } from '../components/common/MotionPrimitives';
+import { isSupabaseAuthConfigured } from '../services/authService';
+import { fetchApprovedAvailablePropertyById } from '../services/propertyService';
+import { PropertyListing } from '../types/syntonia';
 
 export const PropertyDetailPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
   const { properties, savedPropertyIds, toggleSaveProperty } = useSyntonia();
   const { openMediaViewer } = useMediaViewer();
-  const property = properties.find((p) => p.id === id);
+  const supabaseActive = isSupabaseAuthConfigured();
+
+  const cachedApprovedAvailable = useMemo(
+    () =>
+      properties.find(
+        (p) =>
+          p.id === id &&
+          p.approvalStatus === 'Approved' &&
+          p.availability === 'Available'
+      ) || null,
+    [id, properties]
+  );
+
+  const [fetchedProperty, setFetchedProperty] = useState<PropertyListing | null>(null);
+  const [fetchResolved, setFetchResolved] = useState<boolean>(!supabaseActive);
+  const [detailLoading, setDetailLoading] = useState<boolean>(supabaseActive);
+  const [detailError, setDetailError] = useState<string | null>(null);
+
   const [activeIndex, setActiveIndex] = useState(0);
   const [slideDir, setSlideDir] = useState<1 | -1>(1);
   const [copiedShare, setCopiedShare] = useState(false);
+
+  const loadProperty = useCallback(async () => {
+    if (!supabaseActive) return;
+    if (!id) {
+      setFetchedProperty(null);
+      setDetailError(null);
+      setDetailLoading(false);
+      setFetchResolved(true);
+      return;
+    }
+
+    setDetailLoading(true);
+    setDetailError(null);
+    const res = await fetchApprovedAvailablePropertyById(id);
+    if (res.error) {
+      setDetailError(res.error);
+      setFetchedProperty(null);
+    } else {
+      setFetchedProperty(res.property);
+      setDetailError(null);
+    }
+    setFetchResolved(true);
+    setDetailLoading(false);
+  }, [id, supabaseActive]);
+
+  useEffect(() => {
+    setActiveIndex(0);
+    setFetchedProperty(null);
+    setDetailError(null);
+    setFetchResolved(!supabaseActive);
+    if (supabaseActive) {
+      void loadProperty();
+    }
+  }, [id, loadProperty, supabaseActive]);
+
+  const rawProperty = supabaseActive
+    ? fetchResolved
+      ? fetchedProperty
+      : cachedApprovedAvailable
+    : cachedApprovedAvailable;
+
+  const property =
+    rawProperty &&
+    rawProperty.approvalStatus === 'Approved' &&
+    rawProperty.availability === 'Available'
+      ? rawProperty
+      : null;
 
   const mediaItems: MediaViewerItem[] = useMemo(
     () =>
@@ -52,20 +121,83 @@ export const PropertyDetailPage: React.FC = () => {
     [property]
   );
 
+  if (supabaseActive && detailLoading && !property) {
+    return (
+      <div className="space-y-6" aria-busy="true">
+        <GlobalBackButton />
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <div className="lg:col-span-7 space-y-3">
+            <div className="aspect-[16/10] rounded-2xl skeleton-box" />
+            <div className="grid grid-cols-5 sm:grid-cols-6 gap-2">
+              {Array.from({ length: 5 }).map((_, i) => (
+                <div key={i} className="aspect-[4/3] rounded-xl skeleton-box" />
+              ))}
+            </div>
+          </div>
+          <div className="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+            <div className="h-4 w-1/2 rounded skeleton-box" />
+            <div className="h-7 w-4/5 rounded skeleton-box" />
+            <div className="h-8 w-1/2 rounded skeleton-box" />
+            <div className="grid grid-cols-4 gap-2">
+              {Array.from({ length: 4 }).map((_, i) => (
+                <div key={i} className="h-16 rounded-xl skeleton-box" />
+              ))}
+            </div>
+            <div className="h-24 rounded-xl skeleton-box" />
+            <div className="h-12 rounded-xl skeleton-box" />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (supabaseActive && detailError && !property) {
+    return (
+      <div className="space-y-3">
+        <GlobalBackButton />
+        <div className="bg-white border border-rose-200 rounded-2xl p-8 text-center space-y-3">
+          <AlertCircle className="w-9 h-9 text-rose-500 mx-auto" />
+          <h1 className="font-display font-bold text-xl text-slate-900">
+            Unable to load property
+          </h1>
+          <p className="text-sm text-slate-600 max-w-md mx-auto">{detailError}</p>
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => void loadProperty()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#0509F9] text-white text-xs font-semibold hover:bg-[#0407d4] cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Try Again</span>
+            </button>
+            <Link
+              to="/properties"
+              className="inline-flex items-center px-4 py-2 rounded-full border border-slate-200 text-slate-700 text-xs font-semibold hover:border-[#0509F9]"
+            >
+              Browse Properties
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (!property) {
     return (
       <div className="space-y-3">
         <GlobalBackButton />
         <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center">
-          <h1 className="font-display font-bold text-xl text-slate-900">Property not found</h1>
-          <p className="text-sm text-slate-600 mt-1">
-            This listing reference may have been removed or is not yet approved.
+          <h1 className="font-display font-bold text-xl text-slate-900">
+            Property not found or unavailable
+          </h1>
+          <p className="text-sm text-slate-600 mt-1 max-w-md mx-auto">
+            This listing may have been rented, marked unavailable, removed, or is not currently approved for public viewing.
           </p>
           <Link
             to="/properties"
             className="mt-4 inline-flex items-center px-4 py-2 rounded-full bg-[#0509F9] text-white text-xs font-semibold"
           >
-            Browse Properties
+            Browse Available Properties
           </Link>
         </div>
       </div>
@@ -211,7 +343,7 @@ export const PropertyDetailPage: React.FC = () => {
 
             <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between gap-2 pointer-events-none">
               <span className="px-3 py-1 rounded-full bg-slate-950/75 text-white text-xs truncate">
-                {activeSlide?.caption}
+                {activeSlide?.caption || property.title}
               </span>
               <div className="flex items-center gap-1.5 shrink-0 pointer-events-auto">
                 <button
@@ -222,43 +354,47 @@ export const PropertyDetailPage: React.FC = () => {
                 >
                   <Maximize2 className="w-3.5 h-3.5" />
                 </button>
-                <span className="px-2.5 py-1 rounded-full bg-slate-950/75 text-white text-xs font-mono tabular-nums">
-                  {activeIndex + 1} / {totalImages}
-                </span>
+                {totalImages > 0 && (
+                  <span className="px-2.5 py-1 rounded-full bg-slate-950/75 text-white text-xs font-mono tabular-nums">
+                    {activeIndex + 1} / {totalImages}
+                  </span>
+                )}
               </div>
             </div>
           </div>
 
           {/* 5-10 Gallery Thumbnail Strip */}
-          <div className="grid grid-cols-5 sm:grid-cols-6 gap-2">
-            {property.images.map((item, idx) => {
-              const isSelected = idx === activeIndex;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => handleSelectSlide(idx)}
-                  className={`relative aspect-[4/3] rounded-xl overflow-hidden transition-opacity cursor-pointer active:scale-95 ${
-                    isSelected ? 'opacity-100' : 'opacity-75 hover:opacity-100'
-                  }`}
-                >
-                  <ImageWithFallback
-                    src={item.url}
-                    svgVariant={item.svgVariant}
-                    alt={item.caption}
-                    className="w-full h-full object-cover"
-                  />
-                  {isSelected && (
-                    <motion.span
-                      layoutId="property-gallery-thumb"
-                      transition={{ type: 'spring', stiffness: 460, damping: 34 }}
-                      className="absolute inset-0 rounded-xl border-2 border-[#0509F9] pointer-events-none"
+          {totalImages > 0 && (
+            <div className="grid grid-cols-5 sm:grid-cols-6 gap-2">
+              {property.images.map((item, idx) => {
+                const isSelected = idx === activeIndex;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => handleSelectSlide(idx)}
+                    className={`relative aspect-[4/3] rounded-xl overflow-hidden transition-opacity cursor-pointer active:scale-95 ${
+                      isSelected ? 'opacity-100' : 'opacity-75 hover:opacity-100'
+                    }`}
+                  >
+                    <ImageWithFallback
+                      src={item.url}
+                      svgVariant={item.svgVariant}
+                      alt={item.caption}
+                      className="w-full h-full object-cover"
                     />
-                  )}
-                </button>
-              );
-            })}
-          </div>
+                    {isSelected && (
+                      <motion.span
+                        layoutId="property-gallery-thumb"
+                        transition={{ type: 'spring', stiffness: 460, damping: 34 }}
+                        className="absolute inset-0 rounded-xl border-2 border-[#0509F9] pointer-events-none"
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Right Details & Action Module matching UI reference */}
@@ -299,6 +435,11 @@ export const PropertyDetailPage: React.FC = () => {
                 {property.neighbourhood}, {property.city}, {property.state}
               </span>
             </p>
+            {property.addressDescription && (
+              <p className="mt-1 pl-5.5 text-xs text-slate-500 leading-relaxed">
+                {property.addressDescription}
+              </p>
+            )}
           </div>
 
           {/* 4-Tile Spec Grid matching UI reference */}
@@ -335,22 +476,29 @@ export const PropertyDetailPage: React.FC = () => {
             <p className="mt-1.5 text-xs sm:text-sm text-slate-600 leading-relaxed">
               {property.description}
             </p>
+            {property.additionalInfo && (
+              <p className="mt-2 text-xs text-slate-500 leading-relaxed">
+                {property.additionalInfo}
+              </p>
+            )}
           </div>
 
           {/* Facilities Grid */}
-          <div>
-            <h2 className="font-display font-bold text-sm text-slate-900 mb-2">Facilities</h2>
-            <div className="flex flex-wrap gap-2">
-              {property.facilities.map((facility) => (
-                <span
-                  key={facility}
-                  className="px-3 py-1.5 rounded-lg bg-[#F2F4F8] text-xs font-medium text-slate-700"
-                >
-                  {facility}
-                </span>
-              ))}
+          {property.facilities.length > 0 && (
+            <div>
+              <h2 className="font-display font-bold text-sm text-slate-900 mb-2">Facilities</h2>
+              <div className="flex flex-wrap gap-2">
+                {property.facilities.map((facility) => (
+                  <span
+                    key={facility}
+                    className="px-3 py-1.5 rounded-lg bg-[#F2F4F8] text-xs font-medium text-slate-700"
+                  >
+                    {facility}
+                  </span>
+                ))}
+              </div>
             </div>
-          </div>
+          )}
 
           {/* Rent This Property CTA + Official Syntonia Contact */}
           <div className="space-y-2.5 pt-2 border-t border-slate-100">
