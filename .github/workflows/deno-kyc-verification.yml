@@ -1,0 +1,50 @@
+name: Deno Verification — Partner KYC Deletion Edge Function
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'supabase/functions/delete-partner-kyc-doc/index.ts'
+      - 'supabase/functions/delete-partner-kyc-doc/core.ts'
+      - 'supabase/functions/delete-partner-kyc-doc/deno.json'
+      - 'supabase/functions/delete-partner-kyc-doc/handler.test.ts'
+      - '.github/workflows/deno-kyc-verification.yml'
+  pull_request:
+    paths:
+      - 'supabase/functions/delete-partner-kyc-doc/index.ts'
+      - 'supabase/functions/delete-partner-kyc-doc/core.ts'
+      - 'supabase/functions/delete-partner-kyc-doc/deno.json'
+      - 'supabase/functions/delete-partner-kyc-doc/handler.test.ts'
+      - '.github/workflows/deno-kyc-verification.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deno-kyc-verification-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deno-check:
+    name: Read-Only Deno Type Check (delete-partner-kyc-doc)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Deno 2.1.4
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: '2.1.4'
+
+      - name: Print installed Deno version
+        run: deno --version
+
+      - name: Run read-only Deno type check
+        run: |
+          deno check --config supabase/functions/delete-partner-kyc-doc/deno.json supabase/functions/delete-partner-kyc-doc/index.ts
