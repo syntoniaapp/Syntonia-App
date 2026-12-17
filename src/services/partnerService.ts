@@ -11,6 +11,18 @@ import { isUserAccountStandingActive } from './authService';
 
 export type PartnerApplicationReviewDecision = 'Under Verification' | 'Approved' | 'Rejected';
 
+export type PartnerKycVerificationDecision =
+  | 'under_review'
+  | 'verified'
+  | 'rejected'
+  | 'resubmission_required';
+
+export type PartnerKycVerificationStatus =
+  | 'pending'
+  | 'not_started'
+  | PartnerKycVerificationDecision
+  | (string & {});
+
 export interface PartnerApplicationRecord {
   id: string;
   userId: string;
@@ -27,6 +39,11 @@ export interface PartnerApplicationRecord {
   propertiesManagedEstimate: string;
   idType: string;
   idNumberLast4: string;
+  kycVerificationStatus: PartnerKycVerificationStatus;
+  kycVerifiedAt: string | null;
+  kycRejectedAt: string | null;
+  kycRejectionReason: string | null;
+  kycAdminNotes: string | null;
   directRelationshipExplanation: string;
   directAuthConfirmed: boolean;
   reviewedBy: string | null;
@@ -76,6 +93,11 @@ interface PartnerApplicationDbRow {
   properties_managed_estimate: string | null;
   id_type: string;
   id_number_last4: string;
+  kyc_verification_status: string | null;
+  kyc_verified_at: string | null;
+  kyc_rejected_at: string | null;
+  kyc_rejection_reason: string | null;
+  kyc_admin_notes: string | null;
   direct_relationship_explanation: string;
   direct_auth_confirmed: boolean;
   reviewed_by: string | null;
@@ -98,6 +120,12 @@ const VALID_ADMIN_REVIEW_DECISIONS: PartnerApplicationReviewDecision[] = [
   'Approved',
   'Rejected',
 ];
+const VALID_PARTNER_KYC_DECISIONS: PartnerKycVerificationDecision[] = [
+  'under_review',
+  'verified',
+  'rejected',
+  'resubmission_required',
+];
 
 const PARTNER_APPLICATION_COLUMNS = [
   'id',
@@ -115,6 +143,11 @@ const PARTNER_APPLICATION_COLUMNS = [
   'properties_managed_estimate',
   'id_type',
   'id_number_last4',
+  'kyc_verification_status',
+  'kyc_verified_at',
+  'kyc_rejected_at',
+  'kyc_rejection_reason',
+  'kyc_admin_notes',
   'direct_relationship_explanation',
   'direct_auth_confirmed',
   'reviewed_by',
@@ -137,6 +170,11 @@ function mapPartnerStatus(raw: string | null | undefined): PartnerVerificationSt
   return 'Not Applied';
 }
 
+function mapPartnerKycStatus(raw: string | null | undefined): PartnerKycVerificationStatus {
+  const cleaned = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return cleaned || 'pending';
+}
+
 function mapPartnerApplicationRow(row: PartnerApplicationDbRow): PartnerApplicationRecord {
   return {
     id: row.id,
@@ -154,6 +192,11 @@ function mapPartnerApplicationRow(row: PartnerApplicationDbRow): PartnerApplicat
     propertiesManagedEstimate: row.properties_managed_estimate || '',
     idType: row.id_type,
     idNumberLast4: row.id_number_last4,
+    kycVerificationStatus: mapPartnerKycStatus(row.kyc_verification_status),
+    kycVerifiedAt: row.kyc_verified_at || null,
+    kycRejectedAt: row.kyc_rejected_at || null,
+    kycRejectionReason: row.kyc_rejection_reason || null,
+    kycAdminNotes: row.kyc_admin_notes || null,
     directRelationshipExplanation: row.direct_relationship_explanation,
     directAuthConfirmed: Boolean(row.direct_auth_confirmed),
     reviewedBy: row.reviewed_by || null,
@@ -473,6 +516,14 @@ export async function submitPartnerApplication(
     .single();
 
   if (insertErr || !inserted) {
+    if (insertErr) {
+      console.error('[Syntonía Partner Diagnostic] partner_applications INSERT failed:', {
+        code: insertErr.code ?? null,
+        message: insertErr.message ?? null,
+        details: insertErr.details ?? null,
+        hint: insertErr.hint ?? null,
+      });
+    }
     throw new Error(
       insertErr
         ? formatPartnerDbError(insertErr)
@@ -617,6 +668,70 @@ export async function adminReviewPartnerApplication(params: {
     }
     if (msg.includes('rejection reason is required')) {
       throw new Error('Provide a rejection reason of at least 5 characters.');
+    }
+    if (msg.includes('kyc') && msg.includes('verified')) {
+      throw new Error(
+        'Partner identity KYC must be verified before approving this partner application.'
+      );
+    }
+    if (msg.includes('not found')) {
+      throw new Error('This partner application could not be found.');
+    }
+    throw new Error(formatPartnerDbError(error));
+  }
+
+  return typeof data === 'string' && data ? data : cleanApplicationId;
+}
+
+export async function adminVerifyPartnerKyc(params: {
+  applicationId: string;
+  decision: PartnerKycVerificationDecision;
+  reason?: string;
+  adminNotes?: string;
+}): Promise<string> {
+  await verifyActiveAdminSession();
+  if (!supabase) {
+    throw new Error('Supabase client is unavailable.');
+  }
+
+  const cleanApplicationId = params.applicationId.trim();
+  if (!cleanApplicationId) {
+    throw new Error('Select a valid partner application for identity verification.');
+  }
+
+  if (!VALID_PARTNER_KYC_DECISIONS.includes(params.decision)) {
+    throw new Error(`Invalid KYC verification decision: ${params.decision}`);
+  }
+
+  const requiresReason =
+    params.decision === 'rejected' || params.decision === 'resubmission_required';
+  const trimmedReason = normalizeWhitespace(params.reason || '');
+  if (requiresReason && trimmedReason.length < 5) {
+    throw new Error(
+      params.decision === 'rejected'
+        ? 'Provide a KYC rejection reason of at least 5 characters.'
+        : 'Provide a resubmission explanation of at least 5 characters.'
+    );
+  }
+
+  const trimmedNotes = normalizeWhitespace(params.adminNotes || '');
+  const cleanReason = trimmedReason ? trimmedReason : null;
+  const cleanAdminNotes = trimmedNotes ? trimmedNotes : null;
+
+  const { data, error } = await supabase.rpc('admin_verify_partner_kyc', {
+    p_application_id: cleanApplicationId,
+    p_decision: params.decision,
+    p_reason: requiresReason ? cleanReason : null,
+    p_admin_notes: cleanAdminNotes,
+  });
+
+  if (error) {
+    const msg = (error.message || '').toLowerCase();
+    if (msg.includes('forbidden')) {
+      throw new Error('Forbidden: Active administrator permissions are required.');
+    }
+    if (msg.includes('reason') && (msg.includes('required') || msg.includes('character'))) {
+      throw new Error('Provide an explanation of at least 5 characters.');
     }
     if (msg.includes('not found')) {
       throw new Error('This partner application could not be found.');

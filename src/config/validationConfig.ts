@@ -33,8 +33,7 @@ export type MediaKindKey =
   | 'social-video'
   | 'comment-image'
   | 'avatar-image'
-  | 'advocacy-evidence'
-  | 'partner-verification-doc';
+  | 'advocacy-evidence';
 
 export interface TextValidationRule {
   label: string;
@@ -374,22 +373,6 @@ export const VALIDATION_CONFIG = {
       allowedVideoMimeTypes: ['video/mp4', 'video/webm'] as readonly string[],
       allowedDocumentMimeTypes: ['application/pdf'] as readonly string[],
       supabaseBucket: 'advocacy-evidence',
-    },
-
-    partnerVerificationDoc: {
-      kind: 'partner-verification-doc' as MediaKindKey,
-      label: 'Verification document',
-      maxCount: 2,
-      maxBytes: 10 * 1024 * 1024,
-      allowedMimeTypes: [
-        'image/jpeg',
-        'image/jpg',
-        'image/png',
-        'image/webp',
-        'application/pdf',
-      ] as readonly string[],
-      allowedExtensions: ['.jpg', '.jpeg', '.png', '.webp', '.pdf'] as readonly string[],
-      supabaseBucket: 'partner-verification-docs',
     },
   },
 } as const;

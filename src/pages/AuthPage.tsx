@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import React, { useEffect, useRef, useState } from 'react';
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
   Building2,
+  CheckCircle2,
   Eye,
   EyeOff,
   Loader2,
@@ -16,8 +17,11 @@ import { useSyntonia } from '../context/SyntoniaContext';
 import { SyntoniaAppIcon } from '../components/auth/SyntoniaAppIcon';
 import {
   AuthSignUpFieldErrors,
+  completeEmailVerificationCallback,
   initiateGoogleOAuth,
   isSupabaseAuthConfigured,
+  resendVerificationEmail,
+  resolvePostAuthDestination,
   submitLogin,
   submitPasswordReset,
   submitSignUp,
@@ -33,19 +37,27 @@ import { FieldError } from '../components/common/ValidationMessage';
 
 type AuthScreenMode = 'welcome' | 'register' | 'login' | 'forgot-password' | 'verify-email';
 
+type VerifyEmailLocationState = {
+  email?: string;
+  info?: string;
+} | null;
+
 export const AuthPage: React.FC = () => {
   const { mode } = useParams<{ mode?: string }>();
-  const activeMode: AuthScreenMode =
-    mode === 'register' ||
-    mode === 'login' ||
-    mode === 'forgot-password' ||
-    mode === 'verify-email'
-      ? mode
-      : 'welcome';
+  const location = useLocation();
+  const isVerifyEmailPath = location.pathname.replace(/\/+$/, '') === '/auth/verify-email';
+  const activeMode: AuthScreenMode = isVerifyEmailPath
+    ? 'verify-email'
+    : mode === 'register' ||
+      mode === 'login' ||
+      mode === 'forgot-password' ||
+      mode === 'verify-email'
+    ? mode
+    : 'welcome';
 
   const navigate = useNavigate();
   const prefersReduced = useReducedMotion();
-  const { switchDemoAccount, syncAuthUser } = useSyntonia();
+  const { isDemoAuthenticated, switchDemoAccount, syncAuthUser, user } = useSyntonia();
 
   // Sign-Up state
   const [firstName, setFirstName] = useState('');
@@ -84,6 +96,214 @@ export const AuthPage: React.FC = () => {
     type: 'error' | 'info' | 'success';
     message: string;
   } | null>(null);
+
+  // Email Verification callback & resend state
+  const verifyState = (location.state as VerifyEmailLocationState) ?? null;
+  const [verifyStatus, setVerifyStatus] = useState<'pending' | 'verifying' | 'verified' | 'error'>(
+    'pending'
+  );
+  const [verifyFeedback, setVerifyFeedback] = useState<{
+    type: 'error' | 'info' | 'success';
+    message: string;
+  } | null>(
+    verifyState?.info
+      ? { type: 'info', message: verifyState.info }
+      : null
+  );
+  const [resendEmailInput, setResendEmailInput] = useState(verifyState?.email || '');
+  const [pendingVerifyTarget, setPendingVerifyTarget] = useState<{
+    email: string;
+    source: 'signup' | 'resend';
+  } | null>(verifyState?.email ? { email: verifyState.email, source: 'signup' } : null);
+  const [resendSubmitting, setResendSubmitting] = useState(false);
+  const handledVerifyCallbackRef = useRef<string | null>(null);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (verifyState?.email) {
+      setResendEmailInput((prev) => prev || verifyState.email || '');
+      setPendingVerifyTarget((prev) =>
+        prev || { email: verifyState.email!, source: 'signup' }
+      );
+    }
+  }, [verifyState?.email]);
+
+  useEffect(() => {
+    if (activeMode !== 'verify-email') {
+      handledVerifyCallbackRef.current = null;
+      return;
+    }
+
+    const search = location.search;
+    const hash = location.hash;
+    const searchParams = new URLSearchParams(search);
+    const hashParams = new URLSearchParams(hash.startsWith('#') ? hash.slice(1) : hash);
+    const hasCallbackParams = Boolean(
+      searchParams.get('token_hash')?.trim() ||
+        searchParams.get('code')?.trim() ||
+        searchParams.get('error')?.trim() ||
+        hashParams.get('error')?.trim()
+    );
+
+    if (!hasCallbackParams) {
+      if (isDemoAuthenticated && verifyStatus === 'pending') {
+        navigate(resolvePostAuthDestination(user), { replace: true });
+      }
+      return;
+    }
+
+    if (!isSupabaseAuthConfigured()) {
+      setVerifyStatus('pending');
+      return;
+    }
+
+    const callbackSignature = `${search}|${hash}`;
+    if (handledVerifyCallbackRef.current === callbackSignature) {
+      return;
+    }
+    handledVerifyCallbackRef.current = callbackSignature;
+
+    setVerifyStatus('verifying');
+    setVerifyFeedback({
+      type: 'info',
+      message: 'Confirming your email verification link and signing you in...',
+    });
+
+    const clearSensitiveVerificationParamsFromUrl = () => {
+      if (typeof window === 'undefined') return;
+      if (window.location.pathname.replace(/\/+$/, '') !== '/auth/verify-email') return;
+      try {
+        const currentUrl = new URL(window.location.href);
+        const sensitiveKeys = [
+          'token_hash',
+          'type',
+          'code',
+          'token',
+          'access_token',
+          'refresh_token',
+          'error',
+          'error_code',
+          'error_description',
+        ];
+        let mutated = false;
+        for (const key of sensitiveKeys) {
+          if (currentUrl.searchParams.has(key)) {
+            currentUrl.searchParams.delete(key);
+            mutated = true;
+          }
+        }
+        if (currentUrl.hash) {
+          currentUrl.hash = '';
+          mutated = true;
+        }
+        if (mutated) {
+          window.history.replaceState(
+            window.history.state,
+            '',
+            `${currentUrl.pathname}${currentUrl.search}`
+          );
+        }
+      } catch {
+        window.history.replaceState(window.history.state, '', '/auth/verify-email');
+      }
+    };
+
+    void (async () => {
+      try {
+        const result = await completeEmailVerificationCallback(search, hash);
+        clearSensitiveVerificationParamsFromUrl();
+        if (!isMountedRef.current) return;
+
+        if (result.status === 'verified' && result.user) {
+          setVerifyStatus('verified');
+          setVerifyFeedback({
+            type: 'success',
+            message: 'Email verified! Redirecting you into Syntonía...',
+          });
+          await syncAuthUser(result.user);
+          if (isMountedRef.current) {
+            navigate(result.destination || resolvePostAuthDestination(result.user), {
+              replace: true,
+            });
+          }
+          return;
+        }
+
+        if (result.status === 'error') {
+          setVerifyStatus('error');
+          setVerifyFeedback({
+            type: 'error',
+            message:
+              result.error ||
+              'We could not verify your email link. Request a new verification email or log in.',
+          });
+          return;
+        }
+
+        setVerifyStatus('pending');
+      } catch {
+        clearSensitiveVerificationParamsFromUrl();
+        if (!isMountedRef.current) return;
+        setVerifyStatus('error');
+        setVerifyFeedback({
+          type: 'error',
+          message:
+            'We could not verify your email link. Request a new verification email or log in.',
+        });
+      }
+    })();
+  }, [
+    activeMode,
+    isDemoAuthenticated,
+    location.hash,
+    location.search,
+    navigate,
+    syncAuthUser,
+    user,
+    verifyStatus,
+  ]);
+
+  const handleResendVerificationSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (resendSubmitting) return;
+    setVerifyFeedback(null);
+    setResendSubmitting(true);
+    const submittedEmail = resendEmailInput.trim().toLowerCase();
+    try {
+      const result = await resendVerificationEmail(resendEmailInput);
+      if (!isMountedRef.current) return;
+      if (result.error) {
+        setVerifyFeedback({ type: 'error', message: result.error });
+        return;
+      }
+      if (result.ok) {
+        if (submittedEmail) {
+          setPendingVerifyTarget({ email: submittedEmail, source: 'resend' });
+        }
+        setVerifyFeedback({
+          type: 'info',
+          message:
+            result.info ||
+            'If an unverified account exists for this email address, a new verification link has been requested. Please check your inbox and spam folder. If your account is already verified, try signing in.',
+        });
+        return;
+      }
+      if (result.info) {
+        setVerifyFeedback({ type: 'info', message: result.info });
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setResendSubmitting(false);
+      }
+    }
+  };
 
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -130,7 +350,12 @@ export const AuthPage: React.FC = () => {
         return;
       }
       if (result.requiresVerification) {
-        navigate('/auth/verify-email');
+        navigate('/auth/verify-email', {
+          state: {
+            email: email.trim().toLowerCase(),
+            info: result.info,
+          },
+        });
         return;
       }
       if (result.info) {
@@ -939,19 +1164,95 @@ export const AuthPage: React.FC = () => {
 
             <div className="mt-8 space-y-4">
               <div className="w-12 h-12 rounded-2xl bg-[#EEF1FF] flex items-center justify-center text-[#0509F9]">
-                <Mail className="w-5 h-5" />
+                {verifyStatus === 'verifying' ? (
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                ) : verifyStatus === 'verified' ? (
+                  <CheckCircle2 className="w-5 h-5 text-emerald-600" />
+                ) : (
+                  <Mail className="w-5 h-5" />
+                )}
               </div>
+
               <h1 className="font-display font-bold text-2xl text-slate-950 tracking-tight">
-                Verify your account
+                {verifyStatus === 'verifying'
+                  ? 'Verifying your email...'
+                  : verifyStatus === 'verified'
+                  ? 'Email verified'
+                  : verifyStatus === 'error'
+                  ? 'Verification could not be completed'
+                  : 'Check your email inbox'}
               </h1>
+
               <p className="text-sm text-slate-600 leading-relaxed">
-                New accounts verify their email address before full activation. One email address is linked to one Syntonía account.
+                {verifyStatus === 'verifying'
+                  ? 'Please wait while we confirm your email link and prepare your Syntonía session.'
+                  : verifyStatus === 'verified'
+                  ? 'Your email address is confirmed. Taking you into Syntonía now.'
+                  : verifyStatus === 'error'
+                  ? 'Your verification link may have expired, already been used, or become invalid. You can request a fresh link below or sign in if your account is already confirmed.'
+                  : pendingVerifyTarget?.source === 'signup'
+                  ? `Check the inbox for ${pendingVerifyTarget.email} and open your confirmation link to verify your email and continue into Syntonía.`
+                  : pendingVerifyTarget?.source === 'resend'
+                  ? `A verification link was requested for ${pendingVerifyTarget.email}. Open the link once it arrives to verify your account and continue into Syntonía.`
+                  : 'Open the confirmation link from your email to verify your account, or enter your registered email address below to request a new verification link.'}
               </p>
 
-              <FormFeedbackBanner
-                type="info"
-                message="Email and phone verification will complete automatically once Supabase Auth is connected."
-              />
+              {verifyFeedback ? (
+                <FormFeedbackBanner
+                  type={verifyFeedback.type}
+                  message={verifyFeedback.message}
+                />
+              ) : !isSupabaseAuthConfigured() ? (
+                <FormFeedbackBanner
+                  type="info"
+                  message="Email verification completes automatically once Supabase Auth is configured."
+                />
+              ) : null}
+
+              {isSupabaseAuthConfigured() &&
+                verifyStatus !== 'verifying' &&
+                verifyStatus !== 'verified' && (
+                  <form
+                    onSubmit={handleResendVerificationSubmit}
+                    noValidate
+                    className="pt-2 space-y-3 border-t border-slate-100"
+                  >
+                    <div>
+                      <label
+                        htmlFor="resend-verify-email"
+                        className="block text-xs font-semibold text-slate-700 mb-1.5"
+                      >
+                        Didn&apos;t receive the email or link expired?
+                      </label>
+                      <input
+                        id="resend-verify-email"
+                        type="email"
+                        autoComplete="email"
+                        required
+                        value={resendEmailInput}
+                        onChange={(e) => setResendEmailInput(e.target.value)}
+                        placeholder="you@example.com"
+                        className="w-full h-11 px-3.5 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0509F9] focus:ring-2 focus:ring-[#0509F9]/15 transition-all"
+                      />
+                    </div>
+                    <motion.button
+                      type="submit"
+                      disabled={resendSubmitting}
+                      whileTap={{ scale: 0.985 }}
+                      transition={SPRING_TACTILE}
+                      className="w-full h-11 rounded-full border border-[#0509F9] text-[#0509F9] hover:bg-[#EEF1FF]/50 disabled:opacity-60 font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    >
+                      {resendSubmitting ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Sending verification email...</span>
+                        </>
+                      ) : (
+                        <span>Resend Verification Email</span>
+                      )}
+                    </motion.button>
+                  </form>
+                )}
 
               <div className="pt-2 space-y-3">
                 <Link

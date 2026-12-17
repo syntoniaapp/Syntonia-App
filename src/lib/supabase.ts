@@ -129,11 +129,15 @@ function createSyntoniaSupabaseClient(): SupabaseClient | null {
     }
   }
 
+  const isExplicitVerifyEmailCallback =
+    typeof window !== 'undefined' &&
+    window.location.pathname.replace(/\/+$/, '') === '/auth/verify-email';
+
   return createClient(url, key, {
     auth: {
       persistSession: typeof window !== 'undefined',
       autoRefreshToken: typeof window !== 'undefined',
-      detectSessionInUrl: typeof window !== 'undefined',
+      detectSessionInUrl: typeof window !== 'undefined' && !isExplicitVerifyEmailCallback,
       flowType: 'pkce',
       storageKey: `syntonia.supabase.auth.${projectScope}`,
     },

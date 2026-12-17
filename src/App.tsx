@@ -28,7 +28,6 @@ import { PropertyDetailPage } from './pages/PropertyDetailPage';
 import { PublicProfilePage } from './pages/PublicProfilePage';
 import { PulsePage } from './pages/PulsePage';
 import { RoommatesPage } from './pages/RoommatesPage';
-import { StorageOwnershipDiagnosticPage } from './pages/StorageOwnershipDiagnosticPage';
 import { resolvePostAuthDestination } from './services/authService';
 
 const SPLASH_SESSION_KEY = 'syntonia_splash_done';
@@ -174,6 +173,7 @@ const AppRoutesWithSplash: React.FC = () => {
             </GuestOnlyRoute>
           }
         />
+        <Route path="/auth/verify-email" element={<AuthPage />} />
         <Route
           path="/auth/:mode"
           element={
@@ -231,10 +231,6 @@ const AppRoutesWithSplash: React.FC = () => {
           <Route path="/messages" element={<MessagesPage />} />
           <Route path="/notifications" element={<NotificationsPage />} />
           <Route path="/profile" element={<ProfilePage />} />
-          <Route
-            path="/diagnostics/storage-ownership"
-            element={<StorageOwnershipDiagnosticPage />}
-          />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>

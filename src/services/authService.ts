@@ -15,7 +15,7 @@ import {
   validatePhoneNumber,
 } from '../utils/validation';
 import { getSupabaseConfigStatus, isSupabaseConfigured, supabase } from '../lib/supabase';
-import type { Session } from '@supabase/supabase-js';
+import type { EmailOtpType, Session } from '@supabase/supabase-js';
 
 export interface AuthSignUpInput {
   firstName: string;
@@ -61,8 +61,76 @@ export interface AuthActionResult {
   info?: string;
 }
 
+export interface EmailVerificationCallbackResult {
+  status: 'verified' | 'pending' | 'error';
+  user?: HydratedUserProfile;
+  destination?: string;
+  error?: string;
+  info?: string;
+}
+
 export function isSupabaseAuthConfigured(): boolean {
   return isSupabaseConfigured() && Boolean(supabase);
+}
+
+const LOCALHOST_HOSTNAMES = new Set(['localhost', '127.0.0.1', '0.0.0.0', '::1', '[::1]']);
+
+function parseValidExternalOrigin(rawUrl: string | undefined | null): string | null {
+  if (!rawUrl) return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed === 'null') return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+    if (LOCALHOST_HOSTNAMES.has(parsed.hostname.toLowerCase())) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function readConfiguredSiteOrigin(): string | null {
+  const viteEnv =
+    typeof import.meta !== 'undefined' &&
+    (import.meta as unknown as { env?: Record<string, unknown> }).env
+      ? (import.meta as unknown as { env: Record<string, unknown> }).env
+      : undefined;
+
+  const candidates = [
+    viteEnv?.VITE_SITE_URL,
+    viteEnv?.VITE_APP_URL,
+    viteEnv?.NEXT_PUBLIC_SITE_URL,
+    viteEnv?.NEXT_PUBLIC_APP_URL,
+  ];
+
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string') {
+      const origin = parseValidExternalOrigin(candidate);
+      if (origin) return origin;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves a safe absolute redirect URL for Supabase Auth callbacks using the active
+ * browser origin when externally accessible, falling back to an explicitly configured
+ * site origin (or `undefined` so Supabase uses its configured Site URL) and never
+ * overriding remote Supabase Auth with a `localhost` URL.
+ */
+export function resolveAuthRedirectUrl(path: string): string | undefined {
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const browserOrigin =
+    typeof window !== 'undefined' ? parseValidExternalOrigin(window.location.origin) : null;
+  const targetOrigin = browserOrigin ?? readConfiguredSiteOrigin();
+  if (!targetOrigin) {
+    return undefined;
+  }
+  return `${targetOrigin}${normalizedPath}`;
 }
 
 export function isUserAccountStandingActive(
@@ -598,14 +666,13 @@ export async function submitSignUp(input: AuthSignUpInput): Promise<AuthActionRe
       const firstName = input.firstName.trim();
       const lastName = input.lastName.trim();
       const fullName = `${firstName} ${lastName}`.trim();
-      const redirectTo =
-        typeof window !== 'undefined' ? `${window.location.origin}/onboarding` : undefined;
+      const emailRedirectTo = resolveAuthRedirectUrl('/auth/verify-email');
 
       const { data, error } = await supabase.auth.signUp({
         email,
         password: input.password,
         options: {
-          emailRedirectTo: redirectTo,
+          ...(emailRedirectTo ? { emailRedirectTo } : {}),
           data: {
             first_name: firstName,
             last_name: lastName,
@@ -954,12 +1021,11 @@ export async function initiateGoogleOAuth(): Promise<AuthActionResult> {
   }
 
   try {
-    const redirectTo =
-      typeof window !== 'undefined' ? `${window.location.origin}/onboarding` : undefined;
+    const redirectTo = resolveAuthRedirectUrl('/onboarding');
     const { error } = await supabase.auth.signInWithOAuth({
       provider: 'google',
       options: {
-        redirectTo,
+        ...(redirectTo ? { redirectTo } : {}),
       },
     });
     if (error) {
@@ -992,10 +1058,9 @@ export async function submitPasswordReset(email: string): Promise<AuthActionResu
   }
 
   try {
-    const redirectTo =
-      typeof window !== 'undefined' ? `${window.location.origin}/auth/login` : undefined;
+    const redirectTo = resolveAuthRedirectUrl('/auth/login');
     const { error } = await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase(), {
-      redirectTo,
+      ...(redirectTo ? { redirectTo } : {}),
     });
     if (error) {
       return { ok: false, error: error.message };
@@ -1008,6 +1073,402 @@ export async function submitPasswordReset(email: string): Promise<AuthActionResu
     return {
       ok: false,
       error: 'Unable to send password recovery email right now. Please try again.',
+    };
+  }
+}
+
+const EMAIL_VERIFICATION_CANONICAL_TYPES = new Set(['', 'email', 'signup']);
+const ALLOWED_SECONDARY_EMAIL_OTP_TYPES = new Set<EmailOtpType>([
+  'magiclink',
+  'email_change',
+]);
+
+const verificationCallbackPromises = new Map<string, Promise<EmailVerificationCallbackResult>>();
+
+function mapVerificationErrorMessage(
+  errorCode: string | null,
+  errorDescription: string | null
+): string {
+  const codeLower = (errorCode || '').toLowerCase();
+  const descLower = (errorDescription || '').toLowerCase();
+
+  if (codeLower === 'otp_expired' || descLower.includes('expired')) {
+    return 'This email verification link has expired. Request a new verification email below or log in if your account is already verified.';
+  }
+  if (
+    descLower.includes('code verifier') ||
+    descLower.includes('flow state') ||
+    descLower.includes('pkce')
+  ) {
+    return 'This older verification link was opened in a different browser or session than where you signed up. Try logging in with your email and password, or request a fresh verification email below.';
+  }
+  if (codeLower === 'access_denied') {
+    return errorDescription
+      ? `Email verification could not be completed: ${errorDescription}`
+      : 'Email verification was denied or cancelled. Please request a new link or try logging in.';
+  }
+  if (errorDescription) {
+    return errorDescription;
+  }
+  return 'We could not verify your email link. Please request a new verification email or log in.';
+}
+
+/**
+ * Completes the Supabase email verification callback on `/auth/verify-email`.
+ * Supports TokenHash-based confirmation (`token_hash` + `type`) via `verifyOtp()` as the
+ * primary cross-session flow, while preserving PKCE `code` exchange via `exchangeCodeForSession()`
+ * as a fallback for older confirmation links.
+ * Deduplicated per callback signature so mount/rerender cycles never double-consume a one-time token or code.
+ */
+export async function completeEmailVerificationCallback(
+  search: string,
+  hash: string
+): Promise<EmailVerificationCallbackResult> {
+  if (!isSupabaseAuthConfigured() || !supabase) {
+    return { status: 'pending' };
+  }
+
+  const searchParams = new URLSearchParams(search);
+  const hashParams = new URLSearchParams(hash.startsWith('#') ? hash.slice(1) : hash);
+
+  const callbackError = searchParams.get('error') || hashParams.get('error');
+  const callbackErrorCode = searchParams.get('error_code') || hashParams.get('error_code');
+  const callbackErrorDesc =
+    searchParams.get('error_description') || hashParams.get('error_description');
+  const tokenHash = searchParams.get('token_hash')?.trim() || '';
+  const otpTypeRaw = (searchParams.get('type')?.trim() || '').toLowerCase();
+  const code = searchParams.get('code')?.trim() || '';
+
+  if (!callbackError && !tokenHash && !code) {
+    // No callback parameters — check whether a session is already active
+    const { data: sessionData } = await supabase.auth.getSession();
+    if (sessionData.session) {
+      const hydrated = await fetchCurrentSupabaseUser(sessionData.session);
+      if (hydrated.lockedError) {
+        return { status: 'error', error: hydrated.lockedError };
+      }
+      if (hydrated.user) {
+        return {
+          status: 'verified',
+          user: hydrated.user,
+          destination: resolvePostAuthDestination(hydrated.user),
+        };
+      }
+    }
+    return { status: 'pending' };
+  }
+
+  const dedupeKey = `${tokenHash}|${otpTypeRaw}|${code}|${callbackError || ''}|${callbackErrorCode || ''}`;
+  const existing = verificationCallbackPromises.get(dedupeKey);
+  if (existing) {
+    return existing;
+  }
+
+  const projectOrigin = getSupabaseConfigStatus().projectOrigin;
+
+  const task = (async (): Promise<EmailVerificationCallbackResult> => {
+    if (callbackError) {
+      console.warn('[Syntonía Auth Diagnostic] Email verification callback error param:', {
+        projectOrigin,
+        code: callbackErrorCode,
+        message: sanitizeDiagnosticMessage(callbackErrorDesc || callbackError),
+      });
+      return {
+        status: 'error',
+        error: mapVerificationErrorMessage(callbackErrorCode, callbackErrorDesc),
+      };
+    }
+
+    try {
+      let verifiedSession: Session | null = null;
+
+      if (tokenHash) {
+        let resolvedOtpType: EmailOtpType | null = null;
+        if (EMAIL_VERIFICATION_CANONICAL_TYPES.has(otpTypeRaw)) {
+          resolvedOtpType = 'email';
+        } else if (ALLOWED_SECONDARY_EMAIL_OTP_TYPES.has(otpTypeRaw as EmailOtpType)) {
+          resolvedOtpType = otpTypeRaw as EmailOtpType;
+        }
+
+        if (!resolvedOtpType) {
+          console.warn('[Syntonía Auth Diagnostic] Unsupported email verification type:', {
+            projectOrigin,
+            flow: 'token_hash',
+            receivedType: otpTypeRaw.slice(0, 32),
+          });
+          return {
+            status: 'error',
+            error: 'Unsupported verification link type. Request a new verification email or log in.',
+          };
+        }
+
+        const { data, error } =
+          resolvedOtpType === 'email'
+            ? await supabase.auth.verifyOtp({
+                token_hash: tokenHash,
+                type: 'email',
+              })
+            : await supabase.auth.verifyOtp({
+                token_hash: tokenHash,
+                type: resolvedOtpType,
+              });
+
+        if (error) {
+          // If the token was already verified into an active session, proceed cleanly
+          const { data: fallbackSessionData } = await supabase.auth.getSession();
+          if (fallbackSessionData.session) {
+            verifiedSession = fallbackSessionData.session;
+          } else {
+            const errStatus = typeof error.status === 'number' ? error.status : null;
+            const errCode =
+              typeof (error as { code?: unknown }).code === 'string'
+                ? (error as { code: string }).code
+                : null;
+            console.warn('[Syntonía Auth Diagnostic] TokenHash verifyOtp failed:', {
+              projectOrigin,
+              flow: 'token_hash',
+              otpType: resolvedOtpType,
+              status: errStatus,
+              code: errCode,
+              message: sanitizeDiagnosticMessage(error.message || 'Verification failed.'),
+            });
+            return {
+              status: 'error',
+              error: mapVerificationErrorMessage(errCode, error.message),
+            };
+          }
+        } else {
+          verifiedSession = data.session ?? null;
+        }
+      } else if (code) {
+        // Fallback for older PKCE confirmation links
+        const { data, error } = await supabase.auth.exchangeCodeForSession(code);
+        if (error) {
+          // If the code was already exchanged into an active session, proceed cleanly
+          const { data: fallbackSessionData } = await supabase.auth.getSession();
+          if (fallbackSessionData.session) {
+            verifiedSession = fallbackSessionData.session;
+          } else {
+            const errStatus = typeof error.status === 'number' ? error.status : null;
+            const errCode =
+              typeof (error as { code?: unknown }).code === 'string'
+                ? (error as { code: string }).code
+                : null;
+            console.warn('[Syntonía Auth Diagnostic] PKCE exchangeCodeForSession failed:', {
+              projectOrigin,
+              flow: 'pkce_code',
+              status: errStatus,
+              code: errCode,
+              message: sanitizeDiagnosticMessage(error.message || 'Verification failed.'),
+            });
+            return {
+              status: 'error',
+              error: mapVerificationErrorMessage(errCode, error.message),
+            };
+          }
+        } else {
+          verifiedSession = data.session ?? null;
+        }
+      }
+
+      if (!verifiedSession) {
+        const { data: currentSessionData } = await supabase.auth.getSession();
+        verifiedSession = currentSessionData.session ?? null;
+      }
+
+      if (!verifiedSession) {
+        return {
+          status: 'error',
+          error:
+            'Your email appears confirmed, but no active sign-in session was returned. Please log in with your email and password.',
+        };
+      }
+
+      const hydrated = await fetchCurrentSupabaseUser(verifiedSession);
+      if (hydrated.lockedError) {
+        return { status: 'error', error: hydrated.lockedError };
+      }
+      if (!hydrated.user) {
+        return {
+          status: 'error',
+          error:
+            hydrated.diagnosticError ||
+            'Your email was verified, but your profile could not be loaded. Please log in to continue.',
+        };
+      }
+
+      return {
+        status: 'verified',
+        user: hydrated.user,
+        destination: resolvePostAuthDestination(hydrated.user),
+      };
+    } catch (err) {
+      const errStatus =
+        typeof (err as { status?: unknown } | null)?.status === 'number'
+          ? (err as { status: number }).status
+          : null;
+      const errCode =
+        typeof (err as { code?: unknown } | null)?.code === 'string'
+          ? (err as { code: string }).code
+          : null;
+      const rawMessage = err instanceof Error && err.message ? err.message : String(err);
+
+      console.warn('[Syntonía Auth Diagnostic] Email verification callback exception:', {
+        projectOrigin,
+        flow: tokenHash ? 'token_hash' : 'pkce_code',
+        status: errStatus,
+        code: errCode,
+        message: sanitizeDiagnosticMessage(rawMessage),
+      });
+
+      return {
+        status: 'error',
+        error:
+          err instanceof Error && err.message
+            ? mapVerificationErrorMessage(errCode, err.message)
+            : 'Unable to reach Syntonía verification service. Please try again.',
+      };
+    }
+  })();
+
+  verificationCallbackPromises.set(dedupeKey, task);
+  return task;
+}
+
+function sanitizeDiagnosticMessage(rawMessage: string): string {
+  return rawMessage
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [redacted]')
+    .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[redacted-jwt]')
+    .replace(/((?:access_token|refresh_token|token_hash|token|apikey|api_key|password|code)=)[^&\s]+/gi, '$1[redacted]')
+    .slice(0, 300);
+}
+
+function extractOriginSafely(rawUrl: string | undefined | null): string | null {
+  if (!rawUrl) return null;
+  try {
+    return new URL(rawUrl).origin;
+  } catch {
+    return null;
+  }
+}
+
+function isRateLimitAuthError(
+  status: number | null,
+  code: string | null,
+  message: string
+): boolean {
+  const codeLower = (code || '').toLowerCase();
+  const msgLower = message.toLowerCase();
+  return (
+    status === 429 ||
+    codeLower === 'over_email_send_rate_limit' ||
+    codeLower === 'over_request_rate_limit' ||
+    codeLower.includes('rate_limit') ||
+    msgLower.includes('rate limit') ||
+    msgLower.includes('too many requests') ||
+    msgLower.includes('only request this after') ||
+    msgLower.includes('for security purposes, you can only request this')
+  );
+}
+
+const RESEND_VERIFICATION_ACK_MESSAGE =
+  'If an unverified account exists for this email address, a new verification link has been requested. Please check your inbox and spam folder. If your account is already verified, try signing in.';
+
+/**
+ * Requests a Supabase signup verification email pointing to the active `/auth/verify-email` callback.
+ * Note: Supabase intentionally returns HTTP 200 without sending an email for already-confirmed or
+ * non-existent accounts (anti-enumeration), so an `error === null` response is treated as a request
+ * acknowledgment rather than proof of email delivery.
+ */
+export async function resendVerificationEmail(emailRaw: string): Promise<AuthActionResult> {
+  const emailCheck = validateEmail(emailRaw);
+  if (!emailCheck.valid) {
+    return { ok: false, error: 'Enter the email address you used to create your account.' };
+  }
+
+  const projectOrigin = getSupabaseConfigStatus().projectOrigin;
+  if (!isSupabaseAuthConfigured() || !supabase) {
+    return {
+      ok: false,
+      pendingBackend: true,
+      info: 'Verification email resend is available when Supabase Auth is connected.',
+    };
+  }
+
+  const email = emailRaw.trim().toLowerCase();
+  const emailRedirectTo = resolveAuthRedirectUrl('/auth/verify-email');
+  const redirectOrigin = extractOriginSafely(emailRedirectTo);
+
+  try {
+    const { error } = await supabase.auth.resend({
+      type: 'signup',
+      email,
+      options: {
+        ...(emailRedirectTo ? { emailRedirectTo } : {}),
+      },
+    });
+    if (error) {
+      const errStatus = typeof error.status === 'number' ? error.status : null;
+      const errCode = typeof error.code === 'string' ? error.code : null;
+      const rawMessage = error.message || 'Verification email resend failed.';
+      const rateLimited = isRateLimitAuthError(errStatus, errCode, rawMessage);
+
+      console.warn('[Syntonía Auth Diagnostic] resendVerificationEmail failed:', {
+        projectOrigin,
+        redirectOrigin,
+        category: rateLimited ? 'AUTH_RATE_LIMITED' : 'AUTH_RESEND_ERROR',
+        status: errStatus,
+        code: errCode,
+        message: sanitizeDiagnosticMessage(rawMessage),
+      });
+
+      if (rateLimited) {
+        return {
+          ok: false,
+          error:
+            'Too many verification email requests. Please wait a minute before trying again, and check your inbox and spam folder for any recent link.',
+        };
+      }
+
+      return { ok: false, error: rawMessage };
+    }
+
+    return {
+      ok: true,
+      info: RESEND_VERIFICATION_ACK_MESSAGE,
+    };
+  } catch (err) {
+    const errStatus =
+      typeof (err as { status?: unknown } | null)?.status === 'number'
+        ? (err as { status: number }).status
+        : null;
+    const errCode =
+      typeof (err as { code?: unknown } | null)?.code === 'string'
+        ? (err as { code: string }).code
+        : null;
+    const rawMessage = err instanceof Error && err.message ? err.message : String(err);
+    const rateLimited = isRateLimitAuthError(errStatus, errCode, rawMessage);
+
+    console.warn('[Syntonía Auth Diagnostic] resendVerificationEmail exception:', {
+      projectOrigin,
+      redirectOrigin,
+      category: rateLimited ? 'AUTH_RATE_LIMITED' : 'AUTH_RESEND_EXCEPTION',
+      status: errStatus,
+      code: errCode,
+      message: sanitizeDiagnosticMessage(rawMessage),
+    });
+
+    if (rateLimited) {
+      return {
+        ok: false,
+        error:
+          'Too many verification email requests. Please wait a minute before trying again, and check your inbox and spam folder for any recent link.',
+      };
+    }
+
+    return {
+      ok: false,
+      error: 'Unable to resend verification email right now. Please try again.',
     };
   }
 }

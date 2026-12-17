@@ -49,13 +49,6 @@ export const SUPABASE_MEDIA_BUCKETS: Record<string, SupabaseBucketPolicy> = {
     ],
     ownerScopedPathTemplate: '{userId}/advocacy/{timestamp}-{uuid}.{ext}',
   },
-  partnerVerificationDocs: {
-    bucket: VALIDATION_CONFIG.media.partnerVerificationDoc.supabaseBucket,
-    publicRead: false,
-    maxFileSizeBytes: VALIDATION_CONFIG.media.partnerVerificationDoc.maxBytes,
-    allowedMimeTypes: VALIDATION_CONFIG.media.partnerVerificationDoc.allowedMimeTypes,
-    ownerScopedPathTemplate: '{userId}/kyc/{timestamp}-{uuid}.{ext}',
-  },
 };
 
 export function isSupabaseMediaConfigured(): boolean {
@@ -72,8 +65,6 @@ export function getBucketForMediaKind(kind: MediaKindKey): SupabaseBucketPolicy 
       return SUPABASE_MEDIA_BUCKETS.avatars;
     case 'advocacy-evidence':
       return SUPABASE_MEDIA_BUCKETS.advocacyEvidence;
-    case 'partner-verification-doc':
-      return SUPABASE_MEDIA_BUCKETS.partnerVerificationDocs;
     case 'social-image':
     case 'comment-image':
     default:
