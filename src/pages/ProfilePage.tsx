@@ -23,18 +23,16 @@ import {
 } from '../components/common/MotionPrimitives';
 import { FieldError } from '../components/common/ValidationMessage';
 import { validateFullName, validateTextRule } from '../utils/validation';
-import { isSupabaseAuthConfigured } from '../services/authService';
+import { isSharedDemoAccount } from '../services/authService';
 
 type ProfileTab = 'posts' | 'saved-posts' | 'saved-properties' | 'settings';
 
 export const ProfilePage: React.FC = () => {
   const {
     user,
-    accountType,
     isVerifiedAdmin,
     isDemoAuthenticated,
     partnerStatus,
-    switchDemoAccount,
     logoutDemo,
     updateProfile,
     posts,
@@ -50,6 +48,7 @@ export const ProfilePage: React.FC = () => {
   const [editState, setEditState] = useState(user.state);
   const [editCity, setEditCity] = useState(user.city);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<{
     fullName?: string;
@@ -101,6 +100,7 @@ export const ProfilePage: React.FC = () => {
     }
 
     setFieldErrors({});
+    setSavingSettings(true);
     try {
       await updateProfile({
         fullName: nameCheck.cleanedText || editName.trim(),
@@ -112,6 +112,25 @@ export const ProfilePage: React.FC = () => {
       setTimeout(() => setSavedNotice(false), 2200);
     } catch (err: any) {
       setSettingsError(err?.message || 'Unable to save profile changes.');
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleTogglePreference = async (
+    patch: Partial<Pick<typeof user, 'roommateSearchActive' | 'showLikedPostsPublicly'>>
+  ) => {
+    if (savingSettings) return;
+    setSettingsError(null);
+    setSavingSettings(true);
+    try {
+      await updateProfile(patch);
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 2200);
+    } catch (err: any) {
+      setSettingsError(err?.message || 'Unable to update privacy preference.');
+    } finally {
+      setSavingSettings(false);
     }
   };
 
@@ -119,10 +138,10 @@ export const ProfilePage: React.FC = () => {
     return (
       <div className="bg-white border border-slate-200 rounded-2xl p-8 max-w-lg mx-auto text-center space-y-4">
         <h1 className="font-display font-bold text-xl text-slate-900">
-          You are currently signed out of the demo session
+          You are currently signed out
         </h1>
         <p className="text-sm text-slate-600">
-          Sign in or register a demonstration account to view and manage your Syntonía profile.
+          Sign in or register an account to view and manage your Syntonía profile.
         </p>
         <div className="flex justify-center gap-3">
           <Link
@@ -170,6 +189,11 @@ export const ProfilePage: React.FC = () => {
 
           <h1 className="mt-3 font-display font-bold text-xl sm:text-2xl">{user.fullName}</h1>
           <p className="text-xs text-blue-100">@{user.username}</p>
+          {isSharedDemoAccount(user.email) && (
+            <p className="mt-1 text-[11px] font-medium text-blue-100/90">
+              Shared Demo Account · Investor Preview
+            </p>
+          )}
 
           {/* Elevated Pulse Pill matching UI reference */}
           <div className="mt-3.5 inline-block">
@@ -314,7 +338,7 @@ export const ProfilePage: React.FC = () => {
           ) : (
             <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center space-y-3">
               <p className="text-sm font-semibold text-slate-900">
-                You have not published any posts in this demo session yet
+                You have not published any posts yet
               </p>
               <Link
                 to="/create"
@@ -397,7 +421,7 @@ export const ProfilePage: React.FC = () => {
               type={settingsError ? 'error' : 'success'}
               message={
                 settingsError ||
-                (savedNotice ? 'Profile details updated for this demonstration session.' : null)
+                (savedNotice ? 'Profile details updated successfully.' : null)
               }
             />
 
@@ -469,16 +493,22 @@ export const ProfilePage: React.FC = () => {
               <label className="flex items-center gap-2.5 cursor-pointer">
                 <input
                   type="checkbox"
+                  disabled={savingSettings}
                   checked={user.roommateSearchActive}
-                  onChange={(e) => updateProfile({ roommateSearchActive: e.target.checked })}
+                  onChange={(e) =>
+                    void handleTogglePreference({ roommateSearchActive: e.target.checked })
+                  }
                 />
                 <span>Display my active roommate search status on my profile</span>
               </label>
               <label className="flex items-center gap-2.5 cursor-pointer">
                 <input
                   type="checkbox"
+                  disabled={savingSettings}
                   checked={user.showLikedPostsPublicly}
-                  onChange={(e) => updateProfile({ showLikedPostsPublicly: e.target.checked })}
+                  onChange={(e) =>
+                    void handleTogglePreference({ showLikedPostsPublicly: e.target.checked })
+                  }
                 />
                 <span>Allow other members to view my liked posts</span>
               </label>
@@ -486,11 +516,12 @@ export const ProfilePage: React.FC = () => {
 
             <motion.button
               type="submit"
+              disabled={savingSettings}
               whileTap={{ scale: 0.96 }}
               transition={SPRING_TACTILE}
-              className="px-5 h-10 rounded-full bg-[#0509F9] text-white text-xs font-semibold hover:bg-[#0407d4] transition-colors cursor-pointer"
+              className="px-5 h-10 rounded-full bg-[#0509F9] text-white text-xs font-semibold hover:bg-[#0407d4] disabled:opacity-50 transition-colors cursor-pointer"
             >
-              Save Profile Changes
+              {savingSettings ? 'Saving...' : 'Save Profile Changes'}
             </motion.button>
           </form>
 
@@ -504,47 +535,6 @@ export const ProfilePage: React.FC = () => {
             <p className="text-slate-600">
               Partner Status: <span className="font-semibold text-[#0509F9]">{partnerStatus}</span>
             </p>
-
-            {!isSupabaseAuthConfigured() && (
-              <div className="p-3 rounded-xl bg-[#F6F7FB] border border-slate-200 space-y-2">
-                <p className="font-semibold text-slate-700">Switch Demo Account Role</p>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => switchDemoAccount('tenant')}
-                    className={`py-2 px-2.5 rounded-lg font-semibold cursor-pointer active:scale-95 transition-all ${
-                      accountType === 'tenant' && partnerStatus !== 'Approved'
-                        ? 'bg-[#0509F9] text-white'
-                        : 'bg-white border border-slate-200 text-slate-700'
-                    }`}
-                  >
-                    Ordinary User
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => switchDemoAccount('approved-partner', 'Landlord')}
-                    className={`py-2 px-2.5 rounded-lg font-semibold cursor-pointer active:scale-95 transition-all ${
-                      partnerStatus === 'Approved'
-                        ? 'bg-[#0509F9] text-white'
-                        : 'bg-white border border-slate-200 text-slate-700'
-                    }`}
-                  >
-                    Approved Partner
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => switchDemoAccount('admin')}
-                    className={`py-2 px-2.5 rounded-lg font-semibold cursor-pointer active:scale-95 transition-all ${
-                      accountType === 'admin'
-                        ? 'bg-[#0509F9] text-white'
-                        : 'bg-white border border-slate-200 text-slate-700'
-                    }`}
-                  >
-                    Syntonía Admin
-                  </button>
-                </div>
-              </div>
-            )}
 
             <div className="space-y-2.5 pt-1">
               {isVerifiedAdmin && (

@@ -2,14 +2,13 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
-  Building2,
   CheckCircle2,
+  Compass,
   Eye,
   EyeOff,
   Loader2,
   Lock,
   Mail,
-  ShieldCheck,
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
@@ -19,9 +18,11 @@ import {
   AuthSignUpFieldErrors,
   completeEmailVerificationCallback,
   initiateGoogleOAuth,
+  isDemoAuthAllowed,
   isSupabaseAuthConfigured,
   resendVerificationEmail,
   resolvePostAuthDestination,
+  submitDemoLogin,
   submitLogin,
   submitPasswordReset,
   submitSignUp,
@@ -78,11 +79,16 @@ export const AuthPage: React.FC = () => {
     message: string;
   } | null>(null);
 
-  // Log-In state
+  // Welcome & Log-In state
+  const [welcomeFeedback, setWelcomeFeedback] = useState<{
+    type: 'error' | 'info' | 'success';
+    message: string;
+  } | null>(null);
   const [loginIdentifier, setLoginIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [loginSubmitting, setLoginSubmitting] = useState(false);
+  const [demoLoginSubmitting, setDemoLoginSubmitting] = useState(false);
   const [demoSwitching, setDemoSwitching] = useState<string | null>(null);
   const [loginFeedback, setLoginFeedback] = useState<{
     type: 'error' | 'info' | 'success';
@@ -125,6 +131,11 @@ export const AuthPage: React.FC = () => {
       isMountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    setWelcomeFeedback(null);
+    setLoginFeedback(null);
+  }, [activeMode]);
 
   useEffect(() => {
     if (verifyState?.email) {
@@ -385,7 +396,7 @@ export const AuthPage: React.FC = () => {
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (loginSubmitting) return;
+    if (loginSubmitting || demoLoginSubmitting) return;
     setLoginFeedback(null);
     setLoginSubmitting(true);
 
@@ -409,6 +420,44 @@ export const AuthPage: React.FC = () => {
       }
     } finally {
       setLoginSubmitting(false);
+    }
+  };
+
+  const handleExploreDemoLogin = async (source: 'welcome' | 'login' = 'login') => {
+    if (loginSubmitting || demoLoginSubmitting) return;
+    const setTargetFeedback = source === 'welcome' ? setWelcomeFeedback : setLoginFeedback;
+    setTargetFeedback(null);
+    setDemoLoginSubmitting(true);
+
+    try {
+      const result = await submitDemoLogin();
+      if (!isMountedRef.current) return;
+
+      if (result.error) {
+        setTargetFeedback({ type: 'error', message: result.error });
+        return;
+      }
+      if (result.ok && result.user) {
+        await syncAuthUser(result.user);
+        if (isMountedRef.current) {
+          navigate(result.destination || '/', { replace: true });
+        }
+        return;
+      }
+      if (result.info) {
+        setTargetFeedback({ type: 'info', message: result.info });
+      }
+    } catch {
+      if (isMountedRef.current) {
+        setTargetFeedback({
+          type: 'error',
+          message: 'Unable to sign in to the shared demo account right now. Please try again.',
+        });
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setDemoLoginSubmitting(false);
+      }
     }
   };
 
@@ -442,14 +491,13 @@ export const AuthPage: React.FC = () => {
   };
 
   const handleDemoEnter = async (
-    modeKey: 'tenant' | 'approved-partner' | 'admin' | 'new-onboarding',
-    targetPath: string,
-    role?: 'Landlord'
+    modeKey: 'tenant' | 'new-onboarding',
+    targetPath: string
   ) => {
-    if (isSupabaseAuthConfigured() || demoSwitching) return;
+    if (!isDemoAuthAllowed() || demoSwitching) return;
     setDemoSwitching(modeKey);
     try {
-      await switchDemoAccount(modeKey, role);
+      await switchDemoAccount(modeKey);
       navigate(targetPath, { replace: true });
     } finally {
       setDemoSwitching(null);
@@ -485,10 +533,44 @@ export const AuthPage: React.FC = () => {
               </p>
 
               <div className="w-full mt-9 space-y-3">
+                {welcomeFeedback && (
+                  <div className="text-left">
+                    <FormFeedbackBanner
+                      type={welcomeFeedback.type}
+                      message={welcomeFeedback.message}
+                    />
+                  </div>
+                )}
+
+                <motion.button
+                  type="button"
+                  disabled={demoLoginSubmitting}
+                  onClick={() => handleExploreDemoLogin('welcome')}
+                  whileTap={{ scale: 0.985 }}
+                  transition={SPRING_TACTILE}
+                  className="w-full h-12 rounded-full bg-[#0509F9] hover:bg-[#0407d4] disabled:opacity-60 text-white font-semibold text-[15px] flex items-center justify-center gap-2 transition-colors shadow-sm shadow-[#0509F9]/20 cursor-pointer"
+                >
+                  {demoLoginSubmitting ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Signing into demo...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Compass className="w-4 h-4" />
+                      <span>Explore Demo</span>
+                    </>
+                  )}
+                </motion.button>
+
+                <p className="text-[11px] text-slate-500 pb-1">
+                  Shared preview member account · No registration required
+                </p>
+
                 <motion.div whileTap={{ scale: 0.985 }} transition={SPRING_TACTILE}>
                   <Link
                     to="/auth/register"
-                    className="w-full h-12 rounded-full bg-[#0509F9] hover:bg-[#0407d4] text-white font-semibold text-[15px] flex items-center justify-center transition-colors shadow-sm shadow-[#0509F9]/20"
+                    className="w-full h-12 rounded-full bg-white border border-[#0509F9] hover:bg-[#EEF1FF]/50 text-[#0509F9] font-semibold text-[15px] flex items-center justify-center transition-colors"
                   >
                     Create New Account
                   </Link>
@@ -497,7 +579,7 @@ export const AuthPage: React.FC = () => {
                 <motion.div whileTap={{ scale: 0.985 }} transition={SPRING_TACTILE}>
                   <Link
                     to="/auth/login"
-                    className="w-full h-12 rounded-full bg-white border border-[#0509F9] hover:bg-[#EEF1FF]/50 text-[#0509F9] font-semibold text-[15px] flex items-center justify-center transition-colors"
+                    className="w-full h-12 rounded-full bg-white border border-slate-200 hover:border-[#0509F9] hover:bg-[#EEF1FF]/30 text-slate-800 hover:text-[#0509F9] font-semibold text-[15px] flex items-center justify-center transition-colors"
                   >
                     Log In
                   </Link>
@@ -933,7 +1015,7 @@ export const AuthPage: React.FC = () => {
 
               <motion.button
                 type="submit"
-                disabled={loginSubmitting}
+                disabled={loginSubmitting || demoLoginSubmitting}
                 whileTap={{ scale: 0.985 }}
                 transition={SPRING_TACTILE}
                 className="w-full h-12 rounded-full bg-[#0509F9] hover:bg-[#0407d4] disabled:opacity-60 text-white font-semibold text-[15px] flex items-center justify-center gap-2 transition-colors cursor-pointer"
@@ -956,14 +1038,50 @@ export const AuthPage: React.FC = () => {
               </Link>
             </div>
 
-            {/* Clearly separated Preview Demo Access while Supabase Auth awaits connection */}
-            {!isSupabaseAuthConfigured() && (
+            {isSupabaseAuthConfigured() && (
+              <div className="mt-7 pt-6 border-t border-slate-100">
+                <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                  <div className="space-y-1">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-[#0509F9]">
+                      Investor Preview · Shared Demo Account
+                    </p>
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      Preview Syntonía immediately using our shared demonstration member account with sample data—no sign-up or email verification required.
+                    </p>
+                  </div>
+
+                  <motion.button
+                    type="button"
+                    disabled={loginSubmitting || demoLoginSubmitting}
+                    onClick={() => handleExploreDemoLogin('login')}
+                    whileTap={{ scale: 0.985 }}
+                    transition={SPRING_TACTILE}
+                    className="w-full h-11 rounded-full bg-white border border-[#0509F9] hover:bg-[#EEF1FF] disabled:opacity-60 text-[#0509F9] font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  >
+                    {demoLoginSubmitting ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Signing into demo...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Compass className="w-4 h-4" />
+                        <span>Explore Demo</span>
+                      </>
+                    )}
+                  </motion.button>
+                </div>
+              </div>
+            )}
+
+            {/* Development-only Preview Demo Access when explicitly opted in */}
+            {isDemoAuthAllowed() && (
               <div className="mt-8 pt-6 border-t border-slate-100">
                 <div className="flex items-center justify-between mb-3">
                   <p className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
                     Preview Demo Access
                   </p>
-                  <span className="text-[11px] text-slate-400">Select a role to preview</span>
+                  <span className="text-[11px] text-slate-400">Development preview</span>
                 </div>
 
                 <div className="space-y-2">
@@ -978,46 +1096,6 @@ export const AuthPage: React.FC = () => {
                       <p className="text-[11px] text-slate-500">adaeze.chukwu@example.ng</p>
                     </div>
                     {demoSwitching === 'tenant' ? (
-                      <Loader2 className="w-4 h-4 text-[#0509F9] animate-spin" />
-                    ) : (
-                      <span className="text-xs font-semibold text-[#0509F9]">Enter</span>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={Boolean(demoSwitching)}
-                    onClick={() => handleDemoEnter('approved-partner', '/partner-space', 'Landlord')}
-                    className="w-full px-4 py-2.5 rounded-xl border border-[#0509F9]/25 bg-[#EEF1FF]/50 hover:bg-[#EEF1FF] flex items-center justify-between text-left transition-colors cursor-pointer disabled:opacity-60"
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <Building2 className="w-4 h-4 text-[#0509F9] shrink-0" />
-                      <div>
-                        <p className="text-xs font-semibold text-[#0509F9]">Approved Partner</p>
-                        <p className="text-[11px] text-slate-600">chidi.partner@syntonia.ng</p>
-                      </div>
-                    </div>
-                    {demoSwitching === 'approved-partner' ? (
-                      <Loader2 className="w-4 h-4 text-[#0509F9] animate-spin" />
-                    ) : (
-                      <span className="text-xs font-semibold text-[#0509F9]">Enter</span>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={Boolean(demoSwitching)}
-                    onClick={() => handleDemoEnter('admin', '/admin')}
-                    className="w-full px-4 py-2.5 rounded-xl border border-slate-200 bg-slate-50/70 hover:border-[#0509F9] flex items-center justify-between text-left transition-colors cursor-pointer disabled:opacity-60"
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <ShieldCheck className="w-4 h-4 text-[#0B1238] shrink-0" />
-                      <div>
-                        <p className="text-xs font-semibold text-[#0B1238]">Syntonía Admin</p>
-                        <p className="text-[11px] text-slate-500">operations@syntonia.ng</p>
-                      </div>
-                    </div>
-                    {demoSwitching === 'admin' ? (
                       <Loader2 className="w-4 h-4 text-[#0509F9] animate-spin" />
                     ) : (
                       <span className="text-xs font-semibold text-[#0509F9]">Enter</span>

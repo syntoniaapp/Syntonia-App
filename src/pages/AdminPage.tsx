@@ -35,6 +35,12 @@ import {
   PartnerApplicationRecord,
 } from '../services/partnerService';
 import { AdminPartnerApplicationsPanel } from '../components/admin/AdminPartnerApplicationsPanel';
+import {
+  adminReviewPropertyListingRpc,
+  adminUpdatePropertyRequestRpc,
+  fetchAdminSupabaseListings,
+  fetchAdminSupabasePropertyRequests,
+} from '../services/propertyService';
 
 const STATUS_OPTIONS: Exclude<PropertyRequestStatus, 'Cancelled'>[] = [
   'New Request',
@@ -124,13 +130,34 @@ export const AdminPage: React.FC = () => {
 
   const loadAdminData = useCallback(async () => {
     if (!isAdmin) return;
+    setLoading(true);
+    setError(null);
+
     if (supabaseActive) {
-      await loadPartnerApplications();
+      try {
+        const [, reqRes, listRes] = await Promise.all([
+          loadPartnerApplications(),
+          fetchAdminSupabasePropertyRequests(),
+          fetchAdminSupabaseListings(),
+        ]);
+        if (reqRes.error) {
+          setError(reqRes.error);
+        } else {
+          setRequests(reqRes.requests);
+        }
+        if (listRes.error && !reqRes.error) {
+          setError(listRes.error);
+        } else if (!listRes.error) {
+          setListings(listRes.listings);
+        }
+      } catch {
+        setError('Unable to reach Syntonía Administration database.');
+      } finally {
+        setLoading(false);
+      }
       return;
     }
 
-    setLoading(true);
-    setError(null);
     try {
       const [reqRes, listRes] = await Promise.all([
         fetch('/api/admin/property-requests', { credentials: 'include' }),
@@ -173,6 +200,29 @@ export const AdminPage: React.FC = () => {
     const message = (draftMessage[reqRecord.id] || '').trim();
 
     try {
+      if (supabaseActive) {
+        await adminUpdatePropertyRequestRpc({
+          requestId: reqRecord.id,
+          status: nextStatus,
+          message: message || undefined,
+          forwardResponseId: forwardId || undefined,
+        });
+        const refreshed = await fetchAdminSupabasePropertyRequests();
+        if (!refreshed.error) {
+          setRequests(refreshed.requests);
+        }
+        setDraftMessage((prev) => ({ ...prev, [reqRecord.id]: '' }));
+        setDraftForwardId((prev) => ({ ...prev, [reqRecord.id]: '' }));
+        setFeedback(
+          forwardId
+            ? `Forwarded match and updated ${reqRecord.referenceId} (${nextStatus}). Requester notified.`
+            : `Updated ${reqRecord.referenceId} to ${nextStatus}. Requester notified.`
+        );
+        await refreshNotifications();
+        setTimeout(() => setFeedback(null), 4000);
+        return;
+      }
+
       const res = await fetch(
         `/api/admin/property-requests/${encodeURIComponent(reqRecord.id)}`,
         {
@@ -201,14 +251,17 @@ export const AdminPage: React.FC = () => {
       );
       await refreshNotifications();
       setTimeout(() => setFeedback(null), 4000);
-    } catch {
-      setError('Network error while updating property request.');
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Network error while updating property request.'
+      );
     } finally {
       setSavingId(null);
     }
   };
 
   const handleRetryPartnerNotifications = async (reqId: string, refId: string) => {
+    if (supabaseActive) return;
     setSavingId(reqId);
     try {
       const res = await fetch(
@@ -240,7 +293,28 @@ export const AdminPage: React.FC = () => {
     nextStatus: 'Approved' | 'Pending Admin Review'
   ) => {
     setSavingId(listingId);
+    setError(null);
     try {
+      if (supabaseActive) {
+        await adminReviewPropertyListingRpc(listingId, nextStatus);
+        let refId = '';
+        setListings((prev) =>
+          prev.map((l) => {
+            if (l.id !== listingId) return l;
+            refId = l.referenceId;
+            return {
+              ...l,
+              approvalStatus: nextStatus,
+              verifiedBySyntonia: nextStatus === 'Approved',
+            };
+          })
+        );
+        await refreshHomeFeed().catch(() => {});
+        setFeedback(`Listing ${refId || listingId} set to ${nextStatus}.`);
+        setTimeout(() => setFeedback(null), 3500);
+        return;
+      }
+
       const res = await fetch(`/api/admin/listings/${encodeURIComponent(listingId)}/approve`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -256,8 +330,10 @@ export const AdminPage: React.FC = () => {
       await refreshHomeFeed().catch(() => {});
       setFeedback(`Listing ${data.listing.referenceId} set to ${data.listing.approvalStatus}.`);
       setTimeout(() => setFeedback(null), 3500);
-    } catch {
-      setError('Network error while updating listing approval.');
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Network error while updating listing approval.'
+      );
     } finally {
       setSavingId(null);
     }
@@ -469,16 +545,6 @@ export const AdminPage: React.FC = () => {
           onSyncOwnPartnerStatus={refreshPartnerApplicationStatus}
         />
       ) : activeTab === 'requests' ? (
-        supabaseActive ? (
-          <section className="bg-white border border-slate-200 rounded-2xl p-6 text-center space-y-1.5">
-            <p className="font-display font-bold text-base text-[#0B1238]">
-              Property Requests Admin Migration Upcoming
-            </p>
-            <p className="text-xs text-slate-500">
-              Admin property request management in Supabase mode will be connected in a subsequent phase. Use the Partner Applications tab to review pending partner submissions.
-            </p>
-          </section>
-        ) : (
         <section className="space-y-4">
           <div className="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-4 flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
             <div className="relative flex-1">
@@ -578,21 +644,23 @@ export const AdminPage: React.FC = () => {
                         <p className="text-[11px] text-slate-500">
                           Created {reqItem.createdAt} · Updated {reqItem.updatedAt}
                         </p>
-                        <div className="mt-1 flex flex-wrap sm:justify-end items-center gap-2 text-[11px]">
-                          <span className="text-slate-600">
-                            Notified <strong>{reqItem.notifiedPartnerCount ?? 0}</strong> partner(s)
-                          </span>
-                          <button
-                            type="button"
-                            disabled={savingId === reqItem.id}
-                            onClick={() =>
-                              handleRetryPartnerNotifications(reqItem.id, reqItem.referenceId)
-                            }
-                            className="text-[#0509F9] font-semibold hover:underline cursor-pointer"
-                          >
-                            Retry / Sync Partners
-                          </button>
-                        </div>
+                        {!supabaseActive && (
+                          <div className="mt-1 flex flex-wrap sm:justify-end items-center gap-2 text-[11px]">
+                            <span className="text-slate-600">
+                              Notified <strong>{reqItem.notifiedPartnerCount ?? 0}</strong> partner(s)
+                            </span>
+                            <button
+                              type="button"
+                              disabled={savingId === reqItem.id}
+                              onClick={() =>
+                                handleRetryPartnerNotifications(reqItem.id, reqItem.referenceId)
+                              }
+                              className="text-[#0509F9] font-semibold hover:underline cursor-pointer"
+                            >
+                              Retry / Sync Partners
+                            </button>
+                          </div>
+                        )}
                       </div>
                     </div>
 
@@ -815,20 +883,13 @@ export const AdminPage: React.FC = () => {
             </div>
           )}
         </section>
-        )
       ) : (
-        supabaseActive ? (
-          <section className="bg-white border border-slate-200 rounded-2xl p-6 text-center space-y-1.5">
-            <p className="font-display font-bold text-base text-[#0B1238]">
-              Partner Listings Admin Migration Upcoming
-            </p>
-            <p className="text-xs text-slate-500">
-              Admin property listing moderation in Supabase mode will be connected in a subsequent phase.
-            </p>
-          </section>
-        ) : (
         loading && listings.length === 0 ? (
           <RequestListSkeleton count={3} />
+        ) : listings.length === 0 ? (
+          <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-sm text-slate-500">
+            No partner listings in review right now.
+          </div>
         ) : (
         <section className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {listings.map((listing, idx) => (
@@ -901,7 +962,6 @@ export const AdminPage: React.FC = () => {
             </motion.article>
           ))}
         </section>
-        )
         )
       )}
         </motion.div>

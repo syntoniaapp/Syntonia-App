@@ -1,8 +1,8 @@
 import {
-  NumberRuleKey,
-  NumberValidationRule,
-  TextRuleKey,
-  TextValidationRule,
+  type NumberRuleKey,
+  type NumberValidationRule,
+  type TextRuleKey,
+  type TextValidationRule,
   VALIDATION_CONFIG,
 } from '../config/validationConfig.ts';
 

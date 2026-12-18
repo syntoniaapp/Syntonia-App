@@ -21,9 +21,16 @@ import { SocialPostCard } from '../components/community/SocialPostCard';
 import {
   AnimatedModal,
   EASE_SMOOTH,
+  FormFeedbackBanner,
   SPRING_TACTILE,
 } from '../components/common/MotionPrimitives';
 import { ProfileHeaderSkeleton } from '../components/common/Skeletons';
+import { isSupabaseAuthConfigured } from '../services/authService';
+import {
+  fetchSupabaseFollowList,
+  fetchSupabasePublicProfileByUsername,
+} from '../services/communityService';
+import { isValidUuid } from '../services/onboardingService';
 
 type PublicTab = 'posts' | 'replies' | 'media' | 'liked';
 
@@ -35,6 +42,7 @@ export const PublicProfilePage: React.FC = () => {
   const [profile, setProfile] = useState<PublicUserProfile | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [followError, setFollowError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<PublicTab>('posts');
 
   const [listModal, setListModal] = useState<'followers' | 'following' | null>(null);
@@ -47,8 +55,35 @@ export const PublicProfilePage: React.FC = () => {
     let active = true;
     setLoading(true);
     setError(null);
+    setFollowError(null);
     setActiveTab('posts');
     setListModal(null);
+
+    if (isSupabaseAuthConfigured()) {
+      fetchSupabasePublicProfileByUsername(
+        cleanUsername,
+        user.id && isValidUuid(user.id) ? user.id : undefined
+      )
+        .then((res) => {
+          if (!active) return;
+          if (res.error) {
+            setError(res.error);
+            setProfile(null);
+          } else {
+            setProfile(res.profile);
+          }
+        })
+        .catch((err) => {
+          if (!active) return;
+          setError(err instanceof Error ? err.message : 'Unable to load profile.');
+        })
+        .finally(() => {
+          if (active) setLoading(false);
+        });
+      return () => {
+        active = false;
+      };
+    }
 
     fetch(`/api/users/${encodeURIComponent(cleanUsername)}`, { credentials: 'include' })
       .then(async (res) => {
@@ -73,13 +108,17 @@ export const PublicProfilePage: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [cleanUsername]);
+  }, [cleanUsername, user.id]);
 
   useRestoreScrollOnReady(!loading && Boolean(profile));
 
   const handleToggleProfileFollow = async () => {
     if (!profile || profile.isSelf) return;
-    const result = await toggleFollowByUsername(profile.username);
+    setFollowError(null);
+    const result = await toggleFollowByUsername(profile.username, {
+      targetUserId: isValidUuid(profile.id) ? profile.id : undefined,
+      onError: (msg) => setFollowError(msg),
+    });
     if (result) {
       setProfile((prev) =>
         prev
@@ -100,9 +139,21 @@ export const PublicProfilePage: React.FC = () => {
 
   const openFollowList = async (kind: 'followers' | 'following') => {
     if (!profile) return;
+    setFollowError(null);
     setListModal(kind);
     setListLoading(true);
     try {
+      if (isSupabaseAuthConfigured()) {
+        const res = await fetchSupabaseFollowList(
+          profile.id,
+          kind,
+          user.id && isValidUuid(user.id) ? user.id : undefined
+        );
+        setListUsers(res.accounts);
+        if (res.error) setFollowError(res.error);
+        return;
+      }
+
       const res = await fetch(
         `/api/users/${encodeURIComponent(profile.username)}/${kind}`,
         { credentials: 'include' }
@@ -121,7 +172,11 @@ export const PublicProfilePage: React.FC = () => {
   };
 
   const handleToggleListFollow = async (target: PublicUserSummary) => {
-    const res = await toggleFollowByUsername(target.username);
+    setFollowError(null);
+    const res = await toggleFollowByUsername(target.username, {
+      targetUserId: isValidUuid(target.id) ? target.id : undefined,
+      onError: (msg) => setFollowError(msg),
+    });
     if (!res) return;
     setListUsers((prev) =>
       prev.map((u) =>
@@ -250,7 +305,7 @@ export const PublicProfilePage: React.FC = () => {
             </div>
           </div>
 
-          <div className="max-w-xs mx-auto">
+          <div className="max-w-xs mx-auto space-y-2.5">
             {isOwn ? (
               <Link
                 to="/profile"
@@ -299,6 +354,7 @@ export const PublicProfilePage: React.FC = () => {
                 </AnimatePresence>
               </motion.button>
             )}
+            <FormFeedbackBanner type="error" message={followError} />
           </div>
         </div>
 
@@ -444,6 +500,7 @@ export const PublicProfilePage: React.FC = () => {
             </div>
 
             <div className="p-4 overflow-y-auto space-y-3">
+              <FormFeedbackBanner type="error" message={followError} />
               {listLoading ? (
                 <p className="text-xs text-slate-500 text-center py-6">Loading accounts...</p>
               ) : listUsers.length === 0 ? (

@@ -34,6 +34,7 @@ export const CreatePage: React.FC = () => {
   const [videoDurationSec, setVideoDurationSec] = useState<number | undefined>(undefined);
   const [videoDurationLabel, setVideoDurationLabel] = useState<string | undefined>(undefined);
   const [uploading, setUploading] = useState(false);
+  const [publishing, setPublishing] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [publishedToast, setPublishedToast] = useState(false);
@@ -104,14 +105,14 @@ export const CreatePage: React.FC = () => {
     }
   };
 
-  const handlePublish = (e: React.FormEvent) => {
+  const handlePublish = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (uploading) return;
+    if (uploading || publishing) return;
     setErrorMsg('');
 
     const postCheck = validateTextRule('socialPost', content);
     if (!postCheck.valid) {
-      setErrorMsg(postCheck.error || 'Post must contain at least 10 words.');
+      setErrorMsg(postCheck.error || 'Post must contain at least 3 words.');
       return;
     }
 
@@ -120,7 +121,8 @@ export const CreatePage: React.FC = () => {
       .map((t) => (t ? (t.startsWith('#') ? t : `#${t}`) : ''))
       .filter(Boolean);
 
-    createPost({
+    setPublishing(true);
+    const result = await createPost({
       content: postCheck.cleanedText || content.trim(),
       category,
       hashtags: parsedTags,
@@ -132,6 +134,13 @@ export const CreatePage: React.FC = () => {
       mediaVideoDurationSec: videoDurationSec,
       videoDuration: videoDurationLabel,
     });
+    setPublishing(false);
+
+    if (!result.ok) {
+      setErrorMsg(result.error || 'Unable to publish post right now. Please try again.');
+      return;
+    }
+
     setPublishedToast(true);
     setContent('');
     setImageUrls([]);
@@ -165,7 +174,7 @@ export const CreatePage: React.FC = () => {
           type="success"
           message={
             publishedToast
-              ? 'Post added to your demonstration feed! Opening Community...'
+              ? 'Your post is now live! Opening Community...'
               : null
           }
         />
@@ -318,13 +327,13 @@ export const CreatePage: React.FC = () => {
 
             <motion.button
               type="submit"
-              disabled={uploading}
+              disabled={uploading || publishing}
               whileTap={{ scale: 0.97 }}
               transition={SPRING_TACTILE}
               className="inline-flex items-center gap-2 px-5 h-10 rounded-xl bg-[#0509F9] text-white text-sm font-semibold hover:bg-[#0407d4] disabled:opacity-50 transition-colors cursor-pointer"
             >
-              <Send className="w-4 h-4" />
-              <span>Publish Post</span>
+              {publishing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+              <span>{publishing ? 'Publishing...' : 'Publish Post'}</span>
             </motion.button>
           </div>
         </form>

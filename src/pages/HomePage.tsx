@@ -237,10 +237,8 @@ export const HomePage: React.FC = () => {
           </div>
         </section>
 
-        {/* 6. Create a Post (Desktop Homepage Composer) */}
-        <div className="hidden lg:block">
-          <HomePostComposer />
-        </div>
+        {/* 6. Create a Post (Homepage Composer) */}
+        <HomePostComposer />
 
         {/* 7. Social Media Timeline (No "Community Feed" heading & no "Opportunities" on Mobile) */}
         <section aria-label="Social Media Timeline" className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">

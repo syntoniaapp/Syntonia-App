@@ -108,6 +108,7 @@ export const HomePostComposer: React.FC = () => {
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [showScheduler, setShowScheduler] = useState(false);
   const [scheduledFor, setScheduledFor] = useState('');
+  const [publishing, setPublishing] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -249,15 +250,15 @@ export const HomePostComposer: React.FC = () => {
     return unique.length > 0 ? unique : ['#Syntonia'];
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (uploadingMedia) return;
+    if (uploadingMedia || publishing) return;
     setErrorMessage(null);
     setFeedback(null);
 
     const postCheck = validateTextRule('socialPost', content);
     if (!postCheck.valid) {
-      setErrorMessage(postCheck.error || 'Write at least 10 words before posting.');
+      setErrorMessage(postCheck.error || 'Post must contain at least 3 words.');
       return;
     }
 
@@ -297,7 +298,8 @@ export const HomePostComposer: React.FC = () => {
       setScheduledFor('');
       setShowScheduler(false);
     } else {
-      createPost({
+      setPublishing(true);
+      const result = await createPost({
         content: cleanedContent,
         category,
         hashtags,
@@ -309,6 +311,11 @@ export const HomePostComposer: React.FC = () => {
         mediaVideoDurationSec: videoDurationSec,
         videoDuration: videoDurationLabel,
       });
+      setPublishing(false);
+      if (!result.ok) {
+        setErrorMessage(result.error || 'Unable to publish post right now. Please try again.');
+        return;
+      }
       setFeedback('Your post is now live in the Community Feed below.');
     }
 
@@ -319,7 +326,7 @@ export const HomePostComposer: React.FC = () => {
     setTimeout(() => setFeedback(null), 4000);
   };
 
-  const canSubmit = !uploadingMedia && Boolean(content.trim() || imagePreviews.length > 0 || videoPreviewUrl);
+  const canSubmit = !uploadingMedia && !publishing && Boolean(content.trim() || imagePreviews.length > 0 || videoPreviewUrl);
 
   return (
     <section aria-labelledby="create-post-heading" className="space-y-3">
@@ -650,8 +657,14 @@ export const HomePostComposer: React.FC = () => {
                 disabled={!canSubmit}
                 className="inline-flex items-center gap-1.5 px-5 py-2 rounded-full bg-[#0509F9] text-white text-xs sm:text-sm font-semibold hover:bg-[#0407d4] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer shadow-xs"
               >
-                <Send className="w-3.5 h-3.5" />
-                <span>{showScheduler && scheduledFor ? 'Schedule Post' : 'Post'}</span>
+                {publishing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                <span>
+                  {publishing
+                    ? 'Posting...'
+                    : showScheduler && scheduledFor
+                      ? 'Schedule Post'
+                      : 'Post'}
+                </span>
               </motion.button>
             </div>
           </div>

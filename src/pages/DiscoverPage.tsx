@@ -18,7 +18,8 @@ import {
 } from 'lucide-react';
 import { useSyntonia } from '../context/SyntoniaContext';
 import { DEMO_OPPORTUNITIES, DEMO_TRENDING_TOPICS } from '../data/communityData';
-import { rankSuggestedAccountsByInterests } from '../services/onboardingService';
+import { isValidUuid, rankSuggestedAccountsByInterests } from '../services/onboardingService';
+import { isSupabaseAuthConfigured } from '../services/authService';
 import { OpportunityItem } from '../types/syntonia';
 import { ImageWithFallback } from '../components/common/ImageWithFallback';
 import { SocialPostCard } from '../components/community/SocialPostCard';
@@ -93,6 +94,7 @@ export const DiscoverPage: React.FC = () => {
   const [showAllOpportunities, setShowAllOpportunities] = useState(false);
   const [activeOpportunity, setActiveOpportunity] = useState<OpportunityItem | null>(null);
   const [appliedOpportunityIds, setAppliedOpportunityIds] = useState<string[]>([]);
+  const [followError, setFollowError] = useState<string | null>(null);
 
   useEffect(() => {
     setLocalQuery(searchQuery);
@@ -488,6 +490,11 @@ export const DiscoverPage: React.FC = () => {
                   <Users className="w-4 h-4 text-[#0509F9]" />
                   <span>People & Profiles ({socialSearchResults.matchingPeople.length})</span>
                 </h2>
+                {followError && (
+                  <p role="alert" className="text-xs font-medium text-rose-600">
+                    {followError}
+                  </p>
+                )}
                 {socialSearchResults.matchingPeople.length > 0 ? (
                   <div className="space-y-3.5">
                     {socialSearchResults.matchingPeople.map((person) => (
@@ -517,11 +524,21 @@ export const DiscoverPage: React.FC = () => {
                           </div>
                         </Link>
                         {(() => {
+                          const hasUuid = isValidUuid(person.id);
+                          if (isSupabaseAuthConfigured() && !hasUuid) {
+                            return null;
+                          }
                           const following = isFollowingHandle(person.handle) || Boolean(person.isFollowing);
                           return (
                             <button
                               type="button"
-                              onClick={() => void toggleFollowByUsername(person.handle)}
+                              onClick={() => {
+                                setFollowError(null);
+                                void toggleFollowByUsername(person.handle, {
+                                  targetUserId: hasUuid ? person.id : undefined,
+                                  onError: setFollowError,
+                                });
+                              }}
                               className={`shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-semibold transition-colors cursor-pointer ${
                                 following
                                   ? 'bg-slate-100 text-slate-800 hover:bg-slate-200'
@@ -829,6 +846,11 @@ export const DiscoverPage: React.FC = () => {
                 </p>
               )}
             </div>
+            {followError && (
+              <p role="alert" className="text-xs font-medium text-rose-600">
+                {followError}
+              </p>
+            )}
             <div className="space-y-3.5">
               {orderedSuggestedAccounts.map((acc) => (
                 <div
@@ -858,7 +880,13 @@ export const DiscoverPage: React.FC = () => {
                     type="button"
                     whileTap={{ scale: 0.94 }}
                     transition={SPRING_TACTILE}
-                    onClick={() => void toggleFollowByUsername(acc.handle)}
+                    onClick={() => {
+                      setFollowError(null);
+                      void toggleFollowByUsername(acc.handle, {
+                        targetUserId: isValidUuid(acc.id) ? acc.id : undefined,
+                        onError: setFollowError,
+                      });
+                    }}
                     className={`shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-semibold transition-colors cursor-pointer ${
                       isFollowingHandle(acc.handle)
                         ? 'bg-slate-100 text-slate-800 hover:bg-slate-200'

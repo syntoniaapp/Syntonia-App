@@ -128,6 +128,7 @@ export const AdvocacyPage: React.FC = () => {
           kind: result.kind,
           previewUrl: result.previewUrl,
           thumbnailUrl: result.thumbnailUrl,
+          storagePath: result.storagePath,
           mimeType: result.mimeType,
           sizeBytes: result.sizeBytes,
         });
@@ -188,38 +189,24 @@ export const AdvocacyPage: React.FC = () => {
     setFieldErrors({});
     setSubmitting(true);
     try {
-      const res = await fetch('/api/advocacy/complaints', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({
-          category,
-          propertyReference: propCheck.cleanedText || propertyRef.trim(),
-          description: descCheck.cleanedText || description.trim(),
-          dateOccurred,
-          attachments,
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setFormError(data?.error || 'Could not submit your complaint. Check your details and try again.');
-        return;
-      }
-
-      const created = submitComplaint({
+      const created = await submitComplaint({
         category,
         propertyReference: propCheck.cleanedText || propertyRef.trim(),
         description: descCheck.cleanedText || description.trim(),
         dateOccurred,
         attachments,
       });
-      setAcknowledgementRef(data?.complaint?.referenceId || created.referenceId);
+      setAcknowledgementRef(created.referenceId);
       setPropertyRef('');
       setDateOccurred('');
       setDescription('');
       setAttachments([]);
-    } catch {
-      setFormError('Network error while logging your report. Please try again.');
+    } catch (err) {
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : 'Could not submit your complaint. Check your details and try again.'
+      );
     } finally {
       setSubmitting(false);
     }

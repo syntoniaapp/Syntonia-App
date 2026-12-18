@@ -34,6 +34,7 @@ export interface UploadedAdvocacyFileResult {
   thumbnailUrl?: string;
   mimeType: string;
   sizeBytes: number;
+  storagePath?: string;
 }
 
 type DetectedSignature =
@@ -631,6 +632,7 @@ export async function processAndUploadAdvocacyFile(
         previewUrl: uploaded.url,
         mimeType: uploaded.mimeType,
         sizeBytes: uploaded.sizeBytes,
+        storagePath: uploaded.storagePath,
       };
     } finally {
       URL.revokeObjectURL(decoded.objectUrl);
@@ -656,6 +658,7 @@ export async function processAndUploadAdvocacyFile(
       thumbnailUrl: inspected.thumbnailDataUrl || undefined,
       mimeType: uploaded.mimeType,
       sizeBytes: uploaded.sizeBytes,
+      storagePath: uploaded.storagePath,
     };
   }
 
@@ -676,6 +679,7 @@ export async function processAndUploadAdvocacyFile(
       previewUrl: uploaded.url,
       mimeType: uploaded.mimeType,
       sizeBytes: uploaded.sizeBytes,
+      storagePath: uploaded.storagePath,
     };
   }
 

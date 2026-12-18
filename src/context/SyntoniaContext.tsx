@@ -44,17 +44,56 @@ import { supabase } from '../lib/supabase';
 import {
   canAccessAdminDashboard,
   fetchCurrentSupabaseUser,
+  isDemoAuthAllowed,
   isSupabaseAuthConfigured,
   signOutSupabase,
 } from '../services/authService';
 import {
   fetchEligibleCommunityAccounts,
   fetchFollowedProfileIds,
+  isMissingPublicProfilesViewError,
+  isValidUuid,
 } from '../services/onboardingService';
 import {
+  createSupabasePostComment,
+  createSupabaseSocialPost,
+  fetchSupabaseHomeFeedPosts,
+  fetchSupabasePostById,
+  incrementSupabasePostShare,
+  toggleSupabaseCommentLike,
+  toggleSupabasePostBookmark,
+  toggleSupabasePostLike,
+  toggleSupabasePostRepost,
+  updateSupabaseProfile,
+} from '../services/communityService';
+import {
+  cancelSupabasePropertyRequest,
+  createPartnerSupabaseListing,
+  deletePartnerSupabaseListing,
   fetchApprovedAvailableProperties,
+  fetchMySupabasePropertyRequests,
+  fetchPartnerSupabaseEnquiries,
+  fetchPartnerSupabaseListings,
   fetchPropertyCategories,
+  fetchSavedPropertyIds,
+  submitSupabasePropertyRequest,
+  toggleSavedPropertyInSupabase,
+  updatePartnerSupabaseListing,
 } from '../services/propertyService';
+import {
+  createSupabaseComplaint,
+  fetchSupabaseComplaints,
+  fetchSupabaseConversations,
+  fetchSupabaseNotifications,
+  fetchSupabaseRoommates,
+  markAllSupabaseNotificationsRead,
+  markSupabaseNotificationRead,
+  markSupabaseThreadRead,
+  sendSupabaseMessage,
+  startOrOpenSupabaseConversation,
+  toggleSupabaseRoommateInterest,
+  upsertSupabaseRoommateProfile,
+} from '../services/memberOperationsService';
 import {
   fetchMyPartnerApplicationStatus,
   submitPartnerApplication as submitPartnerApplicationToSupabase,
@@ -158,7 +197,7 @@ interface SyntoniaContextValue {
   savedPropertyIds: string[];
   isInitialFeedLoading: boolean;
   isRefreshingFeed: boolean;
-  toggleSaveProperty: (propertyId: string) => void;
+  toggleSaveProperty: (propertyId: string) => Promise<void>;
   submitPartnerProperty: (
     listing: Omit<PropertyListing, 'id' | 'referenceId' | 'createdAt' | 'approvalStatus' | 'verifiedBySyntonia'>
   ) => PropertyListing;
@@ -183,12 +222,15 @@ interface SyntoniaContextValue {
     mediaImage?: string
   ) => Promise<void>;
   toggleLikeReply: (postId: string, commentId: string, replyId: string) => Promise<void>;
-  createPost: (input: NewPostInput) => SocialPost;
+  createPost: (input: NewPostInput) => Promise<{ ok: boolean; post: SocialPost; error?: string }>;
   schedulePost: (input: NewPostInput & { scheduledFor: string }) => ScheduledPost;
   publishScheduledNow: (scheduledId: string) => void;
   cancelScheduledPost: (scheduledId: string) => void;
-  toggleFollowAccount: (accountId: string) => Promise<void>;
-  toggleFollowByUsername: (usernameOrHandle: string) => Promise<{
+  toggleFollowAccount: (accountId: string, onError?: (message: string) => void) => Promise<void>;
+  toggleFollowByUsername: (
+    usernameOrHandle: string,
+    options?: { targetUserId?: string; onError?: (message: string) => void }
+  ) => Promise<{
     isFollowing: boolean;
     targetFollowersCount?: number;
   } | null>;
@@ -204,13 +246,13 @@ interface SyntoniaContextValue {
   cancelPropertyRequest: (requestId: string) => Promise<PropertyRequestRecord>;
 
   roommates: RoommateProfile[];
-  toggleRoommateInterest: (roommateId: string) => void;
+  toggleRoommateInterest: (roommateId: string) => Promise<void>;
   addRoommateProfile: (
     profile: Omit<RoommateProfile, 'id' | 'initials' | 'compatibilityScore' | 'pulseScore' | 'isActive'>
-  ) => void;
+  ) => Promise<void>;
 
   complaints: AdvocacyComplaint[];
-  submitComplaint: (input: NewComplaintInput) => AdvocacyComplaint;
+  submitComplaint: (input: NewComplaintInput) => Promise<AdvocacyComplaint>;
 
   partnerStatus: PartnerVerificationStatus;
   partnerRole: PartnerRole | null;
@@ -235,20 +277,24 @@ interface SyntoniaContextValue {
   deletePartnerSpaceListing: (id: string) => Promise<void>;
 
   conversations: ConversationThread[];
-  sendMessage: (threadId: string, text: string) => void;
+  activeThreadId: string | null;
+  setActiveThreadId: (threadId: string | null) => void;
+  sendMessage: (threadId: string, text: string) => Promise<void>;
   startOrOpenThread: (participant: {
+    targetUserId?: string;
+    roommateProfileId?: string;
     name: string;
     handle: string;
     initials: string;
     contextLabel: string;
-  }) => string;
+  }) => Promise<string>;
 
   notifications: AppNotification[];
   unreadNotificationsCount: number;
   unreadMessagesCount: number;
   refreshNotifications: () => Promise<void>;
-  markAllNotificationsRead: () => void;
-  markNotificationRead: (id: string) => void;
+  markAllNotificationsRead: () => Promise<void>;
+  markNotificationRead: (id: string) => Promise<void>;
 }
 
 const SyntoniaContext = createContext<SyntoniaContextValue | null>(null);
@@ -280,7 +326,9 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [isInitialFeedLoading, setIsInitialFeedLoading] = useState<boolean>(true);
   const [isRefreshingFeed, setIsRefreshingFeed] = useState<boolean>(false);
 
-  const [posts, setPosts] = useState<SocialPost[]>(DEMO_POSTS);
+  const [posts, setPosts] = useState<SocialPost[]>(() =>
+    isSupabaseAuthConfigured() ? [] : DEMO_POSTS
+  );
   const [scheduledPosts, setScheduledPosts] = useState<ScheduledPost[]>([]);
   const [suggestedAccounts, setSuggestedAccounts] = useState<SuggestedAccount[]>(() =>
     isSupabaseAuthConfigured() ? [] : DEMO_SUGGESTED_ACCOUNTS
@@ -293,8 +341,12 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [myPropertyRequests, setMyPropertyRequests] = useState<PropertyRequestRecord[]>([]);
   const [myPropertyRequestsLoading, setMyPropertyRequestsLoading] = useState(false);
 
-  const [roommates, setRoommates] = useState<RoommateProfile[]>(DEMO_ROOMMATES);
-  const [complaints, setComplaints] = useState<AdvocacyComplaint[]>(DEMO_COMPLAINTS);
+  const [roommates, setRoommates] = useState<RoommateProfile[]>(() =>
+    supabaseActive ? [] : DEMO_ROOMMATES
+  );
+  const [complaints, setComplaints] = useState<AdvocacyComplaint[]>(() =>
+    supabaseActive ? [] : DEMO_COMPLAINTS
+  );
 
   const [partnerStatus, setPartnerStatus] = useState<PartnerVerificationStatus>('Not Applied');
   const [partnerRole, setPartnerRole] = useState<PartnerRole | null>(null);
@@ -302,30 +354,108 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [partnerManagedListings, setPartnerManagedListings] = useState<PropertyListing[]>([]);
   const [partnerListingsLoading, setPartnerListingsLoading] = useState(false);
   const [partnerListingsError, setPartnerListingsError] = useState<string | null>(null);
-  const [partnerRentals] = useState<PartnerRentalRecord[]>(DEMO_PARTNER_RENTALS);
-  const [partnerEnquiries, setPartnerEnquiries] = useState<PartnerEnquiry[]>(DEMO_PARTNER_ENQUIRIES);
-  const [partnerMaintenance] = useState<PartnerMaintenanceItem[]>(DEMO_PARTNER_MAINTENANCE);
+  const [partnerRentals] = useState<PartnerRentalRecord[]>(() =>
+    supabaseActive ? [] : DEMO_PARTNER_RENTALS
+  );
+  const [partnerEnquiries, setPartnerEnquiries] = useState<PartnerEnquiry[]>(() =>
+    supabaseActive ? [] : DEMO_PARTNER_ENQUIRIES
+  );
+  const [partnerMaintenance] = useState<PartnerMaintenanceItem[]>(() =>
+    supabaseActive ? [] : DEMO_PARTNER_MAINTENANCE
+  );
 
-  const [conversations, setConversations] = useState<ConversationThread[]>(DEMO_CONVERSATIONS);
-  const [notifications, setNotifications] = useState<AppNotification[]>(DEMO_NOTIFICATIONS);
+  const [conversations, setConversations] = useState<ConversationThread[]>(() =>
+    supabaseActive ? [] : DEMO_CONVERSATIONS
+  );
+  const [activeThreadId, setActiveThreadIdState] = useState<string | null>(() =>
+    supabaseActive ? null : DEMO_CONVERSATIONS[0]?.id || null
+  );
+  const [notifications, setNotifications] = useState<AppNotification[]>(() =>
+    supabaseActive ? [] : DEMO_NOTIFICATIONS
+  );
 
   const propertiesRef = useRef(properties);
   const postsRef = useRef(posts);
+  const followedAccountIdsRef = useRef(followedAccountIds);
+  const followedHandlesRef = useRef(followedHandles);
+  const suggestedAccountsRef = useRef(suggestedAccounts);
+  const userRef = useRef(user);
+  const accountTypeRef = useRef(accountType);
+  const partnerRoleRef = useRef(partnerRole);
+  const savedPropertyIdsRef = useRef(savedPropertyIds);
+  const roommatesRef = useRef(roommates);
+  const conversationsRef = useRef(conversations);
+
   propertiesRef.current = properties;
   postsRef.current = posts;
+  followedAccountIdsRef.current = followedAccountIds;
+  followedHandlesRef.current = followedHandles;
+  suggestedAccountsRef.current = suggestedAccounts;
+  userRef.current = user;
+  accountTypeRef.current = accountType;
+  partnerRoleRef.current = partnerRole;
+  savedPropertyIdsRef.current = savedPropertyIds;
+  roommatesRef.current = roommates;
+  conversationsRef.current = conversations;
 
-  const refreshNotifications = useCallback(async () => {
-    try {
-      const res = await fetch('/api/notifications', { credentials: 'include' });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.notifications)) {
-          setNotifications(data.notifications);
+  const refreshNotifications = useCallback(
+    async (uidOverride?: string, isAdminOverride?: boolean) => {
+      if (isSupabaseAuthConfigured() && supabase) {
+        try {
+          const { data: sessionData } = await supabase.auth.getSession();
+          const uid = uidOverride || sessionData.session?.user?.id;
+          if (!uid) {
+            setNotifications([]);
+            return;
+          }
+          const isAdminFlag =
+            typeof isAdminOverride === 'boolean'
+              ? isAdminOverride
+              : canAccessAdminDashboard({
+                  isAuthenticated: true,
+                  accountType: accountTypeRef.current,
+                  user: userRef.current,
+                });
+          const items = await fetchSupabaseNotifications(uid, isAdminFlag);
+          setNotifications(items);
+        } catch {
+          // Keep current notifications on transient failure
         }
+        return;
       }
-    } catch {
-      // Keep current notifications if offline
-    }
+
+      try {
+        const res = await fetch('/api/notifications', { credentials: 'include' });
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data.notifications)) {
+            setNotifications(data.notifications);
+          }
+        }
+      } catch {
+        // Keep current notifications if offline
+      }
+    },
+    []
+  );
+
+  const refreshMemberOperationalData = useCallback(async (uid: string) => {
+    if (!isSupabaseAuthConfigured() || !isValidUuid(uid)) return;
+    const [savedIds, nextRoommates, nextComplaints, nextConversations] = await Promise.all([
+      fetchSavedPropertyIds(uid),
+      fetchSupabaseRoommates(uid),
+      fetchSupabaseComplaints(uid),
+      fetchSupabaseConversations(uid),
+    ]);
+    setSavedPropertyIds(savedIds);
+    setRoommates(nextRoommates);
+    setComplaints(nextComplaints);
+    setConversations(nextConversations);
+    setActiveThreadIdState((prev) =>
+      prev && nextConversations.some((c) => c.id === prev)
+        ? prev
+        : nextConversations[0]?.id || null
+    );
   }, []);
 
   const refreshFollowHandles = useCallback(async () => {
@@ -343,10 +473,26 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
           let handleKeys: string[] = [];
           if (followedRes.ids.length > 0) {
-            const { data: followedProfiles, error: profErr } = await supabase
-              .from('profiles')
+            let followedProfiles: Array<{ id: string; username: string | null }> | null = null;
+            let profErr: { code?: string | null; message?: string | null } | null = null;
+
+            const viewRes = await supabase
+              .from('public_profiles')
               .select('id, username')
               .in('id', followedRes.ids);
+
+            if (viewRes.error && isMissingPublicProfilesViewError(viewRes.error)) {
+              const legacyRes = await supabase
+                .from('profiles')
+                .select('id, username')
+                .in('id', followedRes.ids);
+              followedProfiles = legacyRes.data;
+              profErr = legacyRes.error;
+            } else {
+              followedProfiles = viewRes.data;
+              profErr = viewRes.error;
+            }
+
             if (!profErr && Array.isArray(followedProfiles)) {
               handleKeys = followedProfiles
                 .map((p) => (p.username ? normalizeHandleKey(p.username) : ''))
@@ -366,11 +512,19 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           setPosts((prev) =>
             prev.map((p) => ({
               ...p,
-              isFollowingAuthor: handleKeys.includes(normalizeHandleKey(p.authorHandle)),
+              isFollowingAuthor:
+                followedSet.has(p.authorId) ||
+                handleKeys.includes(normalizeHandleKey(p.authorHandle)),
             }))
           );
           return;
         }
+        // Signed-out visitor in Supabase mode: never leak Express demo follow handles
+        setFollowedAccountIds([]);
+        setFollowedHandles([]);
+        setSuggestedAccounts([]);
+        setPosts((prev) => prev.map((p) => ({ ...p, isFollowingAuthor: false })));
+        return;
       } catch {
         // Keep current follow state if transient error occurs
         return;
@@ -415,12 +569,13 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setPropertiesLoading(true);
       setPropertiesError(null);
       try {
-        const [propsRes, catsRes, feedRes] = await Promise.all([
+        const sessionUid = supabase
+          ? (await supabase.auth.getSession()).data.session?.user?.id
+          : undefined;
+        const [propsRes, catsRes, supabaseFeedRes] = await Promise.all([
           fetchApprovedAvailableProperties(),
           fetchPropertyCategories(),
-          fetch('/api/feed/home', { credentials: 'include' })
-            .then((r) => (r.ok ? r.json() : null))
-            .catch(() => null),
+          fetchSupabaseHomeFeedPosts(sessionUid),
         ]);
 
         if (catsRes.error) {
@@ -430,8 +585,22 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           setPropertyCategoriesError(null);
         }
 
-        const nextPosts: SocialPost[] =
-          feedRes && Array.isArray(feedRes.posts) ? feedRes.posts : [];
+        const rawSupabasePosts = supabaseFeedRes.posts;
+        const nextPosts: SocialPost[] = (
+          rawSupabasePosts.length > 0
+            ? rawSupabasePosts
+            : supabaseFeedRes.error
+              ? postsRef.current.length > 0
+                ? postsRef.current
+                : DEMO_POSTS
+              : DEMO_POSTS
+        ).map((post) => ({
+          ...post,
+          isFollowingAuthor:
+            followedAccountIdsRef.current.includes(post.authorId) ||
+            followedHandlesRef.current.includes(normalizeHandleKey(post.authorHandle)),
+        }));
+
         const prevPostMap = new Map(postsRef.current.map((p) => [p.id, p]));
         const newPostsCount = nextPosts.filter((p) => !prevPostMap.has(p.id)).length;
         let updatedPosts = 0;
@@ -550,6 +719,35 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const refreshPartnerSpaceListings = useCallback(async () => {
     setPartnerListingsLoading(true);
     setPartnerListingsError(null);
+
+    if (isSupabaseAuthConfigured() && supabase) {
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        const uid = sessionData.session?.user?.id;
+        if (!uid) {
+          setPartnerManagedListings([]);
+          setPartnerListingsError('Please sign in to access Partner Space.');
+          return;
+        }
+        const [listingsRes, enqList] = await Promise.all([
+          fetchPartnerSupabaseListings(uid),
+          fetchPartnerSupabaseEnquiries(uid),
+        ]);
+        if (listingsRes.error) {
+          setPartnerManagedListings([]);
+          setPartnerListingsError(listingsRes.error);
+        } else {
+          setPartnerManagedListings(listingsRes.listings);
+        }
+        setPartnerEnquiries(enqList);
+      } catch {
+        setPartnerListingsError('Unable to reach Partner Space service.');
+      } finally {
+        setPartnerListingsLoading(false);
+      }
+      return;
+    }
+
     try {
       const res = await fetch('/api/partner/listings', { credentials: 'include' });
       if (!res.ok) {
@@ -579,6 +777,25 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const fetchMyPropertyRequests = useCallback(async (): Promise<PropertyRequestRecord[]> => {
     setMyPropertyRequestsLoading(true);
+
+    if (isSupabaseAuthConfigured() && supabase) {
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        const uid = sessionData.session?.user?.id;
+        if (!uid) {
+          setMyPropertyRequests([]);
+          return [];
+        }
+        const list = await fetchMySupabasePropertyRequests(uid);
+        setMyPropertyRequests(list);
+        return list;
+      } catch {
+        return [];
+      } finally {
+        setMyPropertyRequestsLoading(false);
+      }
+    }
+
     try {
       const res = await fetch('/api/property-requests/mine', { credentials: 'include' });
       if (!res.ok) {
@@ -619,7 +836,7 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         followersCount: serverUser.followersCount ?? 0,
         followingCount: serverUser.followingCount ?? 0,
         roommateSearchActive: Boolean(serverUser.roommateSearchActive),
-        showLikedPostsPublicly: serverUser.showLikedPostsPublicly !== false,
+        showLikedPostsPublicly: serverUser.showLikedPostsPublicly === true,
         promoCodeUsed: serverUser.promoCodeUsed || 'NONE',
         accountType: serverUser.accountType || 'tenant',
         accountStatus: serverUser.accountStatus || 'active',
@@ -658,11 +875,19 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setPartnerManagedListings([]);
         setPartnerListingsError(null);
       }
+      const isAdminFlag = canAccessAdminDashboard({
+        isAuthenticated: true,
+        accountType: nextUser.accountType || 'tenant',
+        user: nextUser,
+      });
       await Promise.all([
         refreshHomeFeed().catch(() => {}),
         refreshFollowHandles(),
-        refreshNotifications(),
+        refreshNotifications(nextUser.id, isAdminFlag),
         fetchMyPropertyRequests(),
+        isSupabaseAuthConfigured() && nextUser.id && isValidUuid(nextUser.id)
+          ? refreshMemberOperationalData(nextUser.id)
+          : Promise.resolve(),
       ]);
     },
     [
@@ -670,6 +895,7 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       fetchMyPropertyRequests,
       refreshFollowHandles,
       refreshHomeFeed,
+      refreshMemberOperationalData,
       refreshNotifications,
       refreshPartnerSpaceListings,
     ]
@@ -696,13 +922,28 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             if (hydrated.user.partnerStatus === 'Approved') {
               void refreshPartnerSpaceListings();
             }
+            const isAdminFlag = canAccessAdminDashboard({
+              isAuthenticated: true,
+              accountType: hydrated.user.accountType || 'tenant',
+              user: hydrated.user,
+            });
             void refreshFollowHandles();
-            void refreshNotifications();
+            void refreshNotifications(hydrated.user.id, isAdminFlag);
             void fetchMyPropertyRequests();
+            if (hydrated.user.id) {
+              void refreshMemberOperationalData(hydrated.user.id);
+            }
             await marketplacePromise;
             return;
           }
+          setIsDemoAuthenticated(false);
           await marketplacePromise;
+          return;
+        }
+
+        if (!isDemoAuthAllowed()) {
+          setIsDemoAuthenticated(false);
+          return;
         }
 
         const res = await fetch('/api/auth/me', { credentials: 'include' });
@@ -738,7 +979,26 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const { data } = supabase.auth.onAuthStateChange((event, session) => {
         if (!active) return;
         if (event === 'SIGNED_OUT') {
+          setUser(INITIAL_DEMO_USER);
           setIsDemoAuthenticated(false);
+          setAccountType('tenant');
+          setPartnerStatus('Not Applied');
+          setPartnerRole(null);
+          setPartnerRejectionReason(null);
+          setFollowedAccountIds([]);
+          setFollowedHandles([]);
+          setSuggestedAccounts([]);
+          setSavedPropertyIds([]);
+          setPartnerManagedListings([]);
+          setPartnerSubmittedProperties([]);
+          setPartnerListingsError(null);
+          setPartnerEnquiries([]);
+          setMyPropertyRequests([]);
+          setRoommates([]);
+          setComplaints([]);
+          setConversations([]);
+          setActiveThreadIdState(null);
+          setNotifications([]);
           return;
         }
         if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') && session) {
@@ -748,7 +1008,20 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             const hydrated = await fetchCurrentSupabaseUser(session);
             if (active && hydrated.user) {
               applyServerUser(hydrated.user);
+              const isAdminFlag = canAccessAdminDashboard({
+                isAuthenticated: true,
+                accountType: hydrated.user.accountType || 'tenant',
+                user: hydrated.user,
+              });
               void refreshFollowHandles();
+              void refreshNotifications(hydrated.user.id, isAdminFlag);
+              void fetchMyPropertyRequests();
+              if (hydrated.user.id) {
+                void refreshMemberOperationalData(hydrated.user.id);
+              }
+              if (hydrated.user.partnerStatus === 'Approved') {
+                void refreshPartnerSpaceListings();
+              }
             }
           }, 0);
         }
@@ -766,11 +1039,15 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     fetchMyPropertyRequests,
     refreshFollowHandles,
     refreshHomeFeed,
+    refreshMemberOperationalData,
     refreshNotifications,
     refreshPartnerSpaceListings,
   ]);
 
   const loginDemo = async (email: string): Promise<{ ok: boolean; error?: string }> => {
+    if (!isDemoAuthAllowed()) {
+      return { ok: false, error: 'Demo login is disabled in this environment.' };
+    }
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
@@ -818,6 +1095,9 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     promoCode: string;
     acceptedTerms: boolean;
   }): Promise<{ ok: boolean; error?: string }> => {
+    if (!isDemoAuthAllowed()) {
+      return { ok: false, error: 'Demo registration is disabled in this environment.' };
+    }
     try {
       const res = await fetch('/api/auth/register', {
         method: 'POST',
@@ -854,13 +1134,15 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const logoutDemo = async () => {
     try {
-      await Promise.all([
-        signOutSupabase(),
-        fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }),
-      ]);
+      if (isSupabaseAuthConfigured()) {
+        await signOutSupabase();
+      } else {
+        await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+      }
     } catch {
       // Clear local session state even if network fails
     }
+    const useSupabase = isSupabaseAuthConfigured();
     setUser(INITIAL_DEMO_USER);
     setIsDemoAuthenticated(false);
     setAccountType('tenant');
@@ -869,14 +1151,49 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setPartnerRejectionReason(null);
     setFollowedAccountIds([]);
     setFollowedHandles([]);
-    setSuggestedAccounts(isSupabaseAuthConfigured() ? [] : DEMO_SUGGESTED_ACCOUNTS);
-    setSavedPropertyIds(isSupabaseAuthConfigured() ? [] : ['prop-lekki-2bed']);
+    setSuggestedAccounts(useSupabase ? [] : DEMO_SUGGESTED_ACCOUNTS);
+    setSavedPropertyIds(useSupabase ? [] : ['prop-lekki-2bed']);
     setPartnerManagedListings([]);
+    setPartnerSubmittedProperties([]);
+    setPartnerListingsError(null);
+    setPartnerEnquiries(useSupabase ? [] : DEMO_PARTNER_ENQUIRIES);
     setMyPropertyRequests([]);
+    setRoommates(useSupabase ? [] : DEMO_ROOMMATES);
+    setComplaints(useSupabase ? [] : DEMO_COMPLAINTS);
+    setConversations(useSupabase ? [] : DEMO_CONVERSATIONS);
+    setActiveThreadIdState(useSupabase ? null : DEMO_CONVERSATIONS[0]?.id || null);
     setNotifications([]);
   };
 
   const updateProfile = async (patch: Partial<UserProfileData>) => {
+    if (isSupabaseAuthConfigured() && supabase) {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (!uid) {
+        throw new Error('Please sign in to update profile settings.');
+      }
+      const res = await updateSupabaseProfile(uid, {
+        fullName: patch.fullName,
+        bio: patch.bio,
+        state: patch.state,
+        city: patch.city,
+        phone: patch.phone,
+        avatarUrl: patch.avatarUrl,
+        roommateSearchActive: patch.roommateSearchActive,
+        showLikedPostsPublicly: patch.showLikedPostsPublicly,
+      });
+      if (res.error) {
+        throw new Error(res.error);
+      }
+      const hydrated = await fetchCurrentSupabaseUser();
+      if (hydrated.user) {
+        applyServerUser(hydrated.user);
+      } else {
+        setUser((prev) => ({ ...prev, ...patch }));
+      }
+      return;
+    }
+
     const res = await fetch('/api/auth/profile', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -894,10 +1211,33 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   };
 
-  const toggleSaveProperty = (propertyId: string) => {
+  const toggleSaveProperty = async (propertyId: string): Promise<void> => {
+    const wasSaved = savedPropertyIdsRef.current.includes(propertyId);
     setSavedPropertyIds((prev) =>
-      prev.includes(propertyId) ? prev.filter((id) => id !== propertyId) : [...prev, propertyId]
+      wasSaved ? prev.filter((id) => id !== propertyId) : [...prev, propertyId]
     );
+
+    if (isSupabaseAuthConfigured() && supabase) {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (!uid) {
+        setSavedPropertyIds((prev) =>
+          wasSaved ? [...prev, propertyId] : prev.filter((id) => id !== propertyId)
+        );
+        return;
+      }
+      if (!isValidUuid(propertyId)) return;
+      const res = await toggleSavedPropertyInSupabase(uid, propertyId, wasSaved);
+      if (!res.ok) {
+        setSavedPropertyIds((prev) =>
+          wasSaved
+            ? prev.includes(propertyId)
+              ? prev
+              : [...prev, propertyId]
+            : prev.filter((id) => id !== propertyId)
+        );
+      }
+    }
   };
 
   const submitPartnerProperty: SyntoniaContextValue['submitPartnerProperty'] = (listing) => {
@@ -925,6 +1265,33 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const fetchPostById = useCallback(
     async (postId: string): Promise<SocialPost | null> => {
+      if (isSupabaseAuthConfigured() && supabase) {
+        if (isValidUuid(postId)) {
+          try {
+            const { data: sessionData } = await supabase.auth.getSession();
+            const uid = sessionData.session?.user?.id;
+            const sbPost = await fetchSupabasePostById(postId, uid);
+            if (sbPost) {
+              const hydrated: SocialPost = {
+                ...sbPost,
+                isFollowingAuthor:
+                  followedAccountIdsRef.current.includes(sbPost.authorId) ||
+                  followedHandlesRef.current.includes(normalizeHandleKey(sbPost.authorHandle)),
+              };
+              mergeServerPost(hydrated);
+              return hydrated;
+            }
+          } catch {
+            // Fall back to cached posts below
+          }
+        }
+        return (
+          postsRef.current.find((p) => p.id === postId) ||
+          DEMO_POSTS.find((p) => p.id === postId) ||
+          null
+        );
+      }
+
       try {
         const res = await fetch(`/api/posts/${encodeURIComponent(postId)}`, {
           credentials: 'include',
@@ -944,66 +1311,159 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const toggleLikePost = (postId: string) => {
+    const currentPost = postsRef.current.find((p) => p.id === postId);
+    const wasLiked = Boolean(currentPost?.isLiked);
     setPosts((prev) =>
       prev.map((post) =>
         post.id === postId
           ? {
               ...post,
-              isLiked: !post.isLiked,
-              likes: post.isLiked ? Math.max(0, post.likes - 1) : post.likes + 1,
+              isLiked: !wasLiked,
+              likes: wasLiked ? Math.max(0, post.likes - 1) : post.likes + 1,
             }
           : post
       )
     );
+
+    const rollback = () => {
+      setPosts((prev) =>
+        prev.map((post) =>
+          post.id === postId
+            ? {
+                ...post,
+                isLiked: wasLiked,
+                likes: wasLiked ? post.likes + 1 : Math.max(0, post.likes - 1),
+              }
+            : post
+        )
+      );
+    };
+
+    if (isSupabaseAuthConfigured() && supabase) {
+      if (!isValidUuid(postId)) return;
+      void supabase.auth.getSession().then(async ({ data }) => {
+        const uid = data.session?.user?.id;
+        if (!uid) {
+          rollback();
+          return;
+        }
+        const res = await toggleSupabasePostLike(uid, postId, wasLiked);
+        if (!res.ok) rollback();
+      });
+      return;
+    }
+
     fetch(`/api/posts/${encodeURIComponent(postId)}/like`, {
       method: 'POST',
       credentials: 'include',
     })
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Failed'))))
       .then((data) => {
         if (data?.post) mergeServerPost(data.post);
       })
-      .catch(() => {});
+      .catch(() => {
+        rollback();
+      });
   };
 
   const toggleRepostPost = (postId: string) => {
+    const currentPost = postsRef.current.find((p) => p.id === postId);
+    const wasReposted = Boolean(currentPost?.isReposted);
     setPosts((prev) =>
       prev.map((post) =>
         post.id === postId
           ? {
               ...post,
-              isReposted: !post.isReposted,
-              reposts: post.isReposted ? Math.max(0, post.reposts - 1) : post.reposts + 1,
+              isReposted: !wasReposted,
+              reposts: wasReposted ? Math.max(0, post.reposts - 1) : post.reposts + 1,
             }
           : post
       )
     );
+
+    const rollback = () => {
+      setPosts((prev) =>
+        prev.map((post) =>
+          post.id === postId
+            ? {
+                ...post,
+                isReposted: wasReposted,
+                reposts: wasReposted ? post.reposts + 1 : Math.max(0, post.reposts - 1),
+              }
+            : post
+        )
+      );
+    };
+
+    if (isSupabaseAuthConfigured() && supabase) {
+      if (!isValidUuid(postId)) return;
+      void supabase.auth.getSession().then(async ({ data }) => {
+        const uid = data.session?.user?.id;
+        if (!uid) {
+          rollback();
+          return;
+        }
+        const res = await toggleSupabasePostRepost(uid, postId, wasReposted);
+        if (!res.ok) rollback();
+      });
+      return;
+    }
+
     fetch(`/api/posts/${encodeURIComponent(postId)}/repost`, {
       method: 'POST',
       credentials: 'include',
     })
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Failed'))))
       .then((data) => {
         if (data?.post) mergeServerPost(data.post);
       })
-      .catch(() => {});
+      .catch(() => {
+        rollback();
+      });
   };
 
   const toggleBookmarkPost = (postId: string) => {
+    const currentPost = postsRef.current.find((p) => p.id === postId);
+    const wasBookmarked = Boolean(currentPost?.isBookmarked);
     setPosts((prev) =>
       prev.map((post) =>
-        post.id === postId ? { ...post, isBookmarked: !post.isBookmarked } : post
+        post.id === postId ? { ...post, isBookmarked: !wasBookmarked } : post
       )
     );
+
+    const rollback = () => {
+      setPosts((prev) =>
+        prev.map((post) =>
+          post.id === postId ? { ...post, isBookmarked: wasBookmarked } : post
+        )
+      );
+    };
+
+    if (isSupabaseAuthConfigured() && supabase) {
+      if (!isValidUuid(postId)) return;
+      void supabase.auth.getSession().then(async ({ data }) => {
+        const uid = data.session?.user?.id;
+        if (!uid) {
+          rollback();
+          return;
+        }
+        const res = await toggleSupabasePostBookmark(uid, postId, wasBookmarked);
+        if (!res.ok) rollback();
+      });
+      return;
+    }
+
     fetch(`/api/posts/${encodeURIComponent(postId)}/bookmark`, {
       method: 'POST',
       credentials: 'include',
     })
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Failed'))))
       .then((data) => {
         if (data?.post) mergeServerPost(data.post);
       })
-      .catch(() => {});
+      .catch(() => {
+        rollback();
+      });
   };
 
   const sharePost = async (postId: string): Promise<void> => {
@@ -1012,6 +1472,14 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         post.id === postId ? { ...post, shares: post.shares + 1 } : post
       )
     );
+
+    if (isSupabaseAuthConfigured() && supabase) {
+      if (isValidUuid(postId)) {
+        await incrementSupabasePostShare(postId).catch(() => {});
+      }
+      return;
+    }
+
     try {
       const res = await fetch(`/api/posts/${encodeURIComponent(postId)}/share`, {
         method: 'POST',
@@ -1033,6 +1501,11 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   ): Promise<void> => {
     const trimmed = content.trim();
     if (!trimmed && !mediaImage) return;
+
+    if (isSupabaseAuthConfigured() && !isValidUuid(postId)) {
+      throw new Error('Comments are only supported on published community posts.');
+    }
+
     const initials = user.fullName
       .split(' ')
       .map((p) => p[0])
@@ -1067,6 +1540,39 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       )
     );
 
+    const rollbackComment = () => {
+      setPosts((prev) =>
+        prev.map((post) =>
+          post.id === postId
+            ? { ...post, comments: post.comments.filter((c) => c.id !== tempCommentId) }
+            : post
+        )
+      );
+    };
+
+    if (isSupabaseAuthConfigured() && supabase) {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (!uid) {
+        rollbackComment();
+        throw new Error('Please sign in to post a comment.');
+      }
+      const res = await createSupabasePostComment({
+        postId,
+        authorId: uid,
+        content: trimmed,
+        mediaImage,
+      });
+      if (res.error) {
+        rollbackComment();
+        throw new Error(res.error);
+      }
+      if (res.post) {
+        mergeServerPost(res.post);
+      }
+      return;
+    }
+
     const res = await fetch(`/api/posts/${encodeURIComponent(postId)}/comment`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1075,13 +1581,7 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      setPosts((prev) =>
-        prev.map((post) =>
-          post.id === postId
-            ? { ...post, comments: post.comments.filter((c) => c.id !== tempCommentId) }
-            : post
-        )
-      );
+      rollbackComment();
       throw new Error(data.error || 'Unable to post comment.');
     }
     if (data?.post) {
@@ -1090,6 +1590,11 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const toggleLikeComment = async (postId: string, commentId: string): Promise<void> => {
+    const targetComment = postsRef.current
+      .find((p) => p.id === postId)
+      ?.comments.find((c) => c.id === commentId);
+    const wasLiked = Boolean(targetComment?.isLiked);
+
     setPosts((prev) =>
       prev.map((post) =>
         post.id === postId
@@ -1098,17 +1603,51 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               comments: post.comments.map((c) => {
                 if (c.id !== commentId) return c;
                 const currentLikes = c.likes ?? 0;
-                const nextLiked = !c.isLiked;
                 return {
                   ...c,
-                  isLiked: nextLiked,
-                  likes: nextLiked ? currentLikes + 1 : Math.max(0, currentLikes - 1),
+                  isLiked: !wasLiked,
+                  likes: !wasLiked ? currentLikes + 1 : Math.max(0, currentLikes - 1),
                 };
               }),
             }
           : post
       )
     );
+
+    const rollback = () => {
+      setPosts((prev) =>
+        prev.map((post) =>
+          post.id === postId
+            ? {
+                ...post,
+                comments: post.comments.map((c) => {
+                  if (c.id !== commentId) return c;
+                  const currentLikes = c.likes ?? 0;
+                  return {
+                    ...c,
+                    isLiked: wasLiked,
+                    likes: wasLiked ? currentLikes + 1 : Math.max(0, currentLikes - 1),
+                  };
+                }),
+              }
+            : post
+        )
+      );
+    };
+
+    if (isSupabaseAuthConfigured() && supabase) {
+      if (!isValidUuid(commentId)) return;
+      const { data: sessionData } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (!uid) {
+        rollback();
+        return;
+      }
+      const res = await toggleSupabaseCommentLike(uid, commentId, wasLiked);
+      if (!res.ok) rollback();
+      return;
+    }
+
     try {
       const res = await fetch(
         `/api/posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}/like`,
@@ -1117,12 +1656,14 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           credentials: 'include',
         }
       );
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.post) mergeServerPost(data.post);
+      if (!res.ok) {
+        rollback();
+        return;
       }
+      const data = await res.json();
+      if (data?.post) mergeServerPost(data.post);
     } catch {
-      // Keep optimistic update
+      rollback();
     }
   };
 
@@ -1134,6 +1675,11 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   ): Promise<void> => {
     const trimmed = content.trim();
     if (!trimmed && !mediaImage) return;
+
+    if (isSupabaseAuthConfigured() && (!isValidUuid(postId) || !isValidUuid(commentId))) {
+      throw new Error('Replies are only supported on published community posts.');
+    }
+
     const initials = user.fullName
       .split(' ')
       .map((p) => p[0])
@@ -1174,17 +1720,7 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       )
     );
 
-    const res = await fetch(
-      `/api/posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}/reply`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ content: trimmed, mediaImage }),
-      }
-    );
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
+    const rollbackReply = () => {
       setPosts((prev) =>
         prev.map((post) =>
           post.id === postId
@@ -1199,6 +1735,44 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             : post
         )
       );
+    };
+
+    if (isSupabaseAuthConfigured() && supabase) {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (!uid) {
+        rollbackReply();
+        throw new Error('Please sign in to post a reply.');
+      }
+      const res = await createSupabasePostComment({
+        postId,
+        authorId: uid,
+        content: trimmed,
+        mediaImage,
+        parentCommentId: commentId,
+      });
+      if (res.error) {
+        rollbackReply();
+        throw new Error(res.error);
+      }
+      if (res.post) {
+        mergeServerPost(res.post);
+      }
+      return;
+    }
+
+    const res = await fetch(
+      `/api/posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}/reply`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ content: trimmed, mediaImage }),
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      rollbackReply();
       throw new Error(data.error || 'Unable to post reply.');
     }
     if (data?.post) {
@@ -1211,6 +1785,12 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     commentId: string,
     replyId: string
   ): Promise<void> => {
+    const targetReply = postsRef.current
+      .find((p) => p.id === postId)
+      ?.comments.find((c) => c.id === commentId)
+      ?.replies?.find((r) => r.id === replyId);
+    const wasLiked = Boolean(targetReply?.isLiked);
+
     setPosts((prev) =>
       prev.map((post) =>
         post.id === postId
@@ -1222,11 +1802,10 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                       ...c,
                       replies: (c.replies || []).map((r) => {
                         if (r.id !== replyId) return r;
-                        const nextLiked = !r.isLiked;
                         return {
                           ...r,
-                          isLiked: nextLiked,
-                          likes: nextLiked ? r.likes + 1 : Math.max(0, r.likes - 1),
+                          isLiked: !wasLiked,
+                          likes: !wasLiked ? r.likes + 1 : Math.max(0, r.likes - 1),
                         };
                       }),
                     }
@@ -1236,6 +1815,47 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           : post
       )
     );
+
+    const rollback = () => {
+      setPosts((prev) =>
+        prev.map((post) =>
+          post.id === postId
+            ? {
+                ...post,
+                comments: post.comments.map((c) =>
+                  c.id === commentId
+                    ? {
+                        ...c,
+                        replies: (c.replies || []).map((r) => {
+                          if (r.id !== replyId) return r;
+                          return {
+                            ...r,
+                            isLiked: wasLiked,
+                            likes: wasLiked ? r.likes + 1 : Math.max(0, r.likes - 1),
+                          };
+                        }),
+                      }
+                    : c
+                ),
+              }
+            : post
+        )
+      );
+    };
+
+    if (isSupabaseAuthConfigured() && supabase) {
+      if (!isValidUuid(replyId)) return;
+      const { data: sessionData } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (!uid) {
+        rollback();
+        return;
+      }
+      const res = await toggleSupabaseCommentLike(uid, replyId, wasLiked);
+      if (!res.ok) rollback();
+      return;
+    }
+
     try {
       const res = await fetch(
         `/api/posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}/replies/${encodeURIComponent(replyId)}/like`,
@@ -1244,17 +1864,19 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           credentials: 'include',
         }
       );
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.post) mergeServerPost(data.post);
+      if (!res.ok) {
+        rollback();
+        return;
       }
+      const data = await res.json();
+      if (data?.post) mergeServerPost(data.post);
     } catch {
-      // Keep optimistic state
+      rollback();
     }
   };
 
   const createPost = useCallback(
-    (input: NewPostInput): SocialPost => {
+    async (input: NewPostInput): Promise<{ ok: boolean; post: SocialPost; error?: string }> => {
       const initials = user.fullName
         .split(' ')
         .map((p) => p[0])
@@ -1292,25 +1914,78 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       };
       setPosts((prev) => [newPost, ...prev]);
 
-      fetch('/api/posts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify(input),
-      })
-        .then(async (res) => {
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) {
-            setPosts((prev) => prev.filter((p) => p.id !== tempId));
-            return;
+      if (isSupabaseAuthConfigured() && supabase) {
+        const authorId = user.id || '';
+        if (!isValidUuid(authorId)) {
+          setPosts((prev) => prev.filter((p) => p.id !== tempId));
+          return {
+            ok: false,
+            post: newPost,
+            error: 'Please sign in with an active account to publish posts.',
+          };
+        }
+        try {
+          const result = await createSupabaseSocialPost({
+            authorId,
+            authorState: user.state,
+            content: input.content,
+            category: input.category,
+            hashtags: input.hashtags,
+            mediaImage: input.mediaImage,
+            mediaImages: input.mediaImages,
+            mediaVideoUrl: input.mediaVideoUrl,
+            mediaVideoThumbnail: input.mediaVideoThumbnail,
+            mediaVideoDurationSec: input.mediaVideoDurationSec,
+          });
+          if (result.post) {
+            setPosts((prev) => prev.map((p) => (p.id === tempId ? result.post! : p)));
+            return { ok: true, post: result.post };
           }
-          if (data?.post) {
-            setPosts((prev) => prev.map((p) => (p.id === tempId ? data.post : p)));
-          }
-        })
-        .catch(() => {});
+          setPosts((prev) => prev.filter((p) => p.id !== tempId));
+          return {
+            ok: false,
+            post: newPost,
+            error: result.error || 'Unable to publish post right now.',
+          };
+        } catch (err) {
+          setPosts((prev) => prev.filter((p) => p.id !== tempId));
+          return {
+            ok: false,
+            post: newPost,
+            error: err instanceof Error ? err.message : 'Unable to publish post right now.',
+          };
+        }
+      }
 
-      return newPost;
+      try {
+        const res = await fetch('/api/posts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify(input),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setPosts((prev) => prev.filter((p) => p.id !== tempId));
+          return {
+            ok: false,
+            post: newPost,
+            error: data?.error || 'Unable to publish post right now.',
+          };
+        }
+        if (data?.post) {
+          setPosts((prev) => prev.map((p) => (p.id === tempId ? data.post : p)));
+          return { ok: true, post: data.post as SocialPost };
+        }
+        return { ok: true, post: newPost };
+      } catch {
+        setPosts((prev) => prev.filter((p) => p.id !== tempId));
+        return {
+          ok: false,
+          post: newPost,
+          error: 'Network error while publishing post.',
+        };
+      }
     },
     [user.fullName, user.id, user.pulseScore, user.state, user.username]
   );
@@ -1339,7 +2014,7 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const publishScheduledNow = (scheduledId: string) => {
     const target = scheduledPosts.find((s) => s.id === scheduledId);
     if (!target) return;
-    createPost({
+    void createPost({
       content: target.content,
       category: target.category,
       hashtags: target.hashtags,
@@ -1362,7 +2037,7 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const due = scheduledPosts.filter((item) => new Date(item.scheduledFor).getTime() <= now);
       if (due.length > 0) {
         due.forEach((item) => {
-          createPost({
+          void createPost({
             content: item.content,
             category: item.category,
             hashtags: item.hashtags,
@@ -1389,12 +2064,17 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const applySupabaseFollowToggle = useCallback(
-    async (uid: string, targetId: string, targetHandleKey?: string) => {
-      if (!supabase || !targetId || targetId === uid) {
+    async (
+      uid: string,
+      targetId: string,
+      targetHandleKey?: string,
+      onError?: (message: string) => void
+    ) => {
+      if (!supabase || !targetId || !isValidUuid(targetId) || targetId === uid) {
         return null;
       }
 
-      const currentlyFollowing = followedAccountIds.includes(targetId);
+      const currentlyFollowing = followedAccountIdsRef.current.includes(targetId);
       const nextFollow = !currentlyFollowing;
 
       setFollowedAccountIds((prev) =>
@@ -1412,19 +2092,35 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setSuggestedAccounts((prev) =>
         prev.map((acc) => (acc.id === targetId ? { ...acc, isFollowing: nextFollow } : acc))
       );
-      if (targetHandleKey) {
-        setPosts((prev) =>
-          prev.map((p) =>
-            normalizeHandleKey(p.authorHandle) === targetHandleKey
-              ? { ...p, isFollowingAuthor: nextFollow }
-              : p
-          )
-        );
-      }
+      setPosts((prev) =>
+        prev.map((p) =>
+          p.authorId === targetId ||
+          (targetHandleKey && normalizeHandleKey(p.authorHandle) === targetHandleKey)
+            ? { ...p, isFollowingAuthor: nextFollow }
+            : p
+        )
+      );
       setUser((u) => ({
         ...u,
         followingCount: nextFollow ? u.followingCount + 1 : Math.max(0, u.followingCount - 1),
       }));
+
+      const rollbackFollowCount = () => {
+        setUser((u) => ({
+          ...u,
+          followingCount: nextFollow ? Math.max(0, u.followingCount - 1) : u.followingCount + 1,
+        }));
+      };
+
+      const formatFollowMutationError = (err: {
+        code?: string | null;
+        message?: string | null;
+      }) => {
+        if (err.code === '42501') {
+          return 'Your account must be active and age-verified to follow members.';
+        }
+        return err.message || 'Unable to update follow status right now. Please try again.';
+      };
 
       try {
         if (nextFollow) {
@@ -1437,8 +2133,10 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               message: error.message,
               details: error.details ?? null,
             });
+            rollbackFollowCount();
             await refreshFollowHandles();
-            return { isFollowing: currentlyFollowing };
+            onError?.(formatFollowMutationError(error));
+            return null;
           }
         } else {
           const { error } = await supabase
@@ -1452,52 +2150,144 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               message: error.message,
               details: error.details ?? null,
             });
+            rollbackFollowCount();
             await refreshFollowHandles();
-            return { isFollowing: currentlyFollowing };
+            onError?.(formatFollowMutationError(error));
+            return null;
           }
         }
         return { isFollowing: nextFollow };
       } catch (err) {
         console.error('[Syntonía Follow] Unexpected error toggling follow:', err);
+        rollbackFollowCount();
         await refreshFollowHandles();
-        return { isFollowing: currentlyFollowing };
+        onError?.('Unable to update follow status right now. Please try again.');
+        return null;
       }
     },
-    [followedAccountIds, refreshFollowHandles]
+    [refreshFollowHandles]
   );
 
   const toggleFollowByUsername = useCallback(
-    async (usernameOrHandle: string) => {
+    async (
+      usernameOrHandle: string,
+      options?: { targetUserId?: string; onError?: (message: string) => void }
+    ) => {
       const key = normalizeHandleKey(usernameOrHandle);
-      if (!key || key === normalizeHandleKey(user.username)) {
+      const requestedTargetId = options?.targetUserId?.trim();
+
+      if (
+        (!key && !requestedTargetId) ||
+        (key && key === normalizeHandleKey(user.username)) ||
+        (requestedTargetId && requestedTargetId === user.id)
+      ) {
         return null;
       }
 
       if (isSupabaseAuthConfigured() && supabase) {
         const { data: sessionData } = await supabase.auth.getSession();
         const uid = sessionData.session?.user?.id;
-        if (uid) {
-          const localMatch = suggestedAccounts.find(
+        if (!uid) {
+          options?.onError?.('Please sign in to follow community members.');
+          return null;
+        }
+
+        if (requestedTargetId && !isValidUuid(requestedTargetId)) {
+          options?.onError?.('Sample preview accounts cannot be followed.');
+          return null;
+        }
+
+        if (requestedTargetId && requestedTargetId === uid) {
+          return null;
+        }
+
+        let targetId = '';
+        let resolvedHandleKey = key;
+
+        if (requestedTargetId) {
+          const localById = suggestedAccountsRef.current.find((acc) => acc.id === requestedTargetId);
+          if (localById) {
+            targetId = localById.id;
+            resolvedHandleKey = normalizeHandleKey(localById.handle) || key;
+          } else {
+            let targetProfile: { id: string; username: string | null } | null = null;
+            let error: { code?: string | null; message?: string | null } | null = null;
+
+            const viewRes = await supabase
+              .from('public_profiles')
+              .select('id, username')
+              .eq('id', requestedTargetId)
+              .maybeSingle();
+
+            if (viewRes.error && isMissingPublicProfilesViewError(viewRes.error)) {
+              const legacyRes = await supabase
+                .from('profiles')
+                .select('id, username')
+                .eq('id', requestedTargetId)
+                .maybeSingle();
+              targetProfile = legacyRes.data;
+              error = legacyRes.error;
+            } else {
+              targetProfile = viewRes.data;
+              error = viewRes.error;
+            }
+
+            if (error || !targetProfile?.id) {
+              console.warn('[Syntonía Follow] Could not resolve target profile by ID:', requestedTargetId);
+              options?.onError?.('This account is not available to follow right now.');
+              return null;
+            }
+
+            targetId = targetProfile.id;
+            resolvedHandleKey = normalizeHandleKey(targetProfile.username || '') || key;
+          }
+        } else {
+          const localMatch = suggestedAccountsRef.current.find(
             (acc) => normalizeHandleKey(acc.handle) === key
           );
-          let targetId = localMatch?.id || '';
+          targetId = localMatch?.id || '';
           if (!targetId) {
-            const { data: targetProfile, error } = await supabase
-              .from('profiles')
-              .select('id')
+            let targetProfile: { id: string; username: string | null } | null = null;
+            let error: { code?: string | null; message?: string | null } | null = null;
+
+            const viewRes = await supabase
+              .from('public_profiles')
+              .select('id, username')
               .eq('username', key)
               .maybeSingle();
+
+            if (viewRes.error && isMissingPublicProfilesViewError(viewRes.error)) {
+              const legacyRes = await supabase
+                .from('profiles')
+                .select('id, username')
+                .eq('username', key)
+                .maybeSingle();
+              targetProfile = legacyRes.data;
+              error = legacyRes.error;
+            } else {
+              targetProfile = viewRes.data;
+              error = viewRes.error;
+            }
+
             if (error || !targetProfile?.id) {
               console.warn('[Syntonía Follow] Could not resolve target profile for handle:', key);
+              options?.onError?.('This account could not be found in active community profiles.');
               return null;
             }
             targetId = targetProfile.id;
+            resolvedHandleKey = normalizeHandleKey(targetProfile.username || '') || key;
           }
-          return applySupabaseFollowToggle(uid, targetId, key);
         }
+
+        return applySupabaseFollowToggle(uid, targetId, resolvedHandleKey, options?.onError);
       }
 
-      const currentlyFollowing = followedHandles.includes(key);
+      if (!isDemoAuthAllowed()) {
+        options?.onError?.('Please sign in to follow community members.');
+        return null;
+      }
+
+      const currentlyFollowing = followedHandlesRef.current.includes(key);
       const nextFollow = !currentlyFollowing;
 
       // Optimistic update across handles, suggested accounts, posts, and user following count
@@ -1519,6 +2309,13 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         followingCount: nextFollow ? u.followingCount + 1 : Math.max(0, u.followingCount - 1),
       }));
 
+      const rollbackDemoCount = () => {
+        setUser((u) => ({
+          ...u,
+          followingCount: nextFollow ? Math.max(0, u.followingCount - 1) : u.followingCount + 1,
+        }));
+      };
+
       try {
         const res = await fetch(`/api/users/${encodeURIComponent(key)}/follow`, {
           method: nextFollow ? 'POST' : 'DELETE',
@@ -1535,32 +2332,60 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               typeof data.targetFollowersCount === 'number' ? data.targetFollowersCount : undefined,
           };
         }
-        // Revert if rejected
+        const errBody = await res.json().catch(() => ({}));
+        rollbackDemoCount();
         await refreshFollowHandles();
+        options?.onError?.(errBody?.error || 'Unable to follow this account right now.');
+        return null;
       } catch {
-        // Keep optimistic state if offline
+        rollbackDemoCount();
+        await refreshFollowHandles();
+        options?.onError?.('Network error while updating follow status.');
+        return null;
       }
-      return { isFollowing: nextFollow };
     },
-    [applySupabaseFollowToggle, followedHandles, refreshFollowHandles, suggestedAccounts, user.username]
+    [applySupabaseFollowToggle, refreshFollowHandles, user.id, user.username]
   );
 
-  const toggleFollowAccount = async (accountId: string) => {
-    const acc = suggestedAccounts.find((a) => a.id === accountId);
+  const toggleFollowAccount = async (
+    accountId: string,
+    onError?: (message: string) => void
+  ) => {
+    const acc = suggestedAccountsRef.current.find((a) => a.id === accountId);
     if (isSupabaseAuthConfigured() && supabase) {
       const { data: sessionData } = await supabase.auth.getSession();
       const uid = sessionData.session?.user?.id;
       if (uid) {
         const handleKey = acc ? normalizeHandleKey(acc.handle) : undefined;
-        await applySupabaseFollowToggle(uid, accountId, handleKey);
+        await applySupabaseFollowToggle(uid, accountId, handleKey, onError);
         return;
       }
+      onError?.('Please sign in to follow community members.');
+      return;
     }
     if (!acc) return;
-    await toggleFollowByUsername(acc.handle);
+    await toggleFollowByUsername(acc.handle, { targetUserId: acc.id, onError });
   };
 
   const submitPropertyRequest = async (input: NewPropertyRequestInput) => {
+    if (isSupabaseAuthConfigured() && supabase) {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (!uid) {
+        throw new Error('Please sign in to submit a property request.');
+      }
+      const res = await submitSupabasePropertyRequest({
+        userId: uid,
+        requesterEmail: userRef.current.email,
+        requesterName: userRef.current.fullName,
+        requesterUsername: userRef.current.username,
+        input,
+      });
+      setMyPropertyRequests((prev) => [res.request, ...prev]);
+      await refreshNotifications(uid);
+      return res;
+    }
+
     const res = await fetch('/api/property-requests', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1582,6 +2407,17 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const cancelPropertyRequest = async (requestId: string): Promise<PropertyRequestRecord> => {
+    if (isSupabaseAuthConfigured() && supabase) {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (!uid) {
+        throw new Error('Please sign in to manage property requests.');
+      }
+      const updated = await cancelSupabasePropertyRequest(uid, requestId);
+      setMyPropertyRequests((prev) => prev.map((r) => (r.id === requestId ? updated : r)));
+      return updated;
+    }
+
     const res = await fetch(`/api/property-requests/${encodeURIComponent(requestId)}/cancel`, {
       method: 'PATCH',
       credentials: 'include',
@@ -1594,13 +2430,68 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return data.request;
   };
 
-  const toggleRoommateInterest = (roommateId: string) => {
+  const toggleRoommateInterest = async (roommateId: string): Promise<void> => {
+    const existing = roommatesRef.current.find((rm) => rm.id === roommateId);
+    const wasSent = Boolean(existing?.interestSent);
     setRoommates((prev) =>
-      prev.map((rm) => (rm.id === roommateId ? { ...rm, interestSent: !rm.interestSent } : rm))
+      prev.map((rm) => (rm.id === roommateId ? { ...rm, interestSent: !wasSent } : rm))
     );
+
+    if (isSupabaseAuthConfigured() && supabase) {
+      if (!isValidUuid(roommateId)) return;
+      const { data: sessionData } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (!uid) {
+        setRoommates((prev) =>
+          prev.map((rm) => (rm.id === roommateId ? { ...rm, interestSent: wasSent } : rm))
+        );
+        throw new Error('Please sign in to express roommate interest.');
+      }
+      const res = await toggleSupabaseRoommateInterest(uid, roommateId, wasSent);
+      if (!res.ok) {
+        setRoommates((prev) =>
+          prev.map((rm) => (rm.id === roommateId ? { ...rm, interestSent: wasSent } : rm))
+        );
+        throw new Error(res.error || 'Unable to update roommate interest.');
+      }
+    }
   };
 
-  const addRoommateProfile: SyntoniaContextValue['addRoommateProfile'] = (profile) => {
+  const addRoommateProfile: SyntoniaContextValue['addRoommateProfile'] = async (profile) => {
+    if (isSupabaseAuthConfigured() && supabase) {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (!uid) {
+        throw new Error('Please sign in to publish a roommate listing.');
+      }
+      const res = await upsertSupabaseRoommateProfile(uid, profile);
+      if (res.error || !res.roommate) {
+        throw new Error(res.error || 'Unable to save roommate listing.');
+      }
+      setRoommates((prev) => {
+        const filtered = prev.filter((item) => item.id !== res.roommate!.id && item.userId !== uid);
+        return [res.roommate!, ...filtered];
+      });
+      return;
+    }
+
+    const res = await fetch('/api/roommates', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({
+        age: profile.age,
+        budgetMinNaira: profile.budgetMinNaira,
+        budgetMaxNaira: profile.budgetMaxNaira,
+        sharingCount: profile.sharingCount,
+        bio: profile.bio,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error || 'Could not publish roommate profile. Check your entries.');
+    }
+
     const initials = profile.name
       .split(' ')
       .map((p) => p[0])
@@ -1618,11 +2509,45 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setRoommates((prev) => [created, ...prev]);
   };
 
-  const submitComplaint = (input: NewComplaintInput): AdvocacyComplaint => {
-    const refId = `ADV-2026-${Math.floor(1000 + Math.random() * 9000)}`;
+  const submitComplaint = async (input: NewComplaintInput): Promise<AdvocacyComplaint> => {
+    if (isSupabaseAuthConfigured() && supabase) {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (!uid) {
+        throw new Error('Please sign in to submit an advocacy complaint.');
+      }
+      const res = await createSupabaseComplaint(uid, input);
+      if (res.error || !res.complaint) {
+        throw new Error(res.error || 'Unable to submit complaint.');
+      }
+      setComplaints((prev) => [res.complaint!, ...prev]);
+      return res.complaint;
+    }
+
+    const res = await fetch('/api/advocacy/complaints', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({
+        category: input.category,
+        propertyReference: input.propertyReference,
+        description: input.description,
+        dateOccurred: input.dateOccurred,
+        attachments: input.attachments,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(
+        data?.error || 'Could not submit your complaint. Check your details and try again.'
+      );
+    }
+
+    const refId =
+      data?.complaint?.referenceId || `ADV-2026-${Math.floor(1000 + Math.random() * 9000)}`;
     const nowDate = new Date().toISOString().slice(0, 10);
     const created: AdvocacyComplaint = {
-      id: `cmp-${Date.now()}`,
+      id: data?.complaint?.id || `cmp-${Date.now()}`,
       referenceId: refId,
       category: input.category,
       propertyReference: input.propertyReference.trim(),
@@ -1709,7 +2634,10 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     mode: 'tenant' | 'approved-partner' | 'pending-partner' | 'admin' | 'new-onboarding',
     role?: PartnerRole
   ) => {
-    if (isSupabaseAuthConfigured()) {
+    if (!isDemoAuthAllowed()) {
+      return;
+    }
+    if (mode === 'admin' || mode === 'approved-partner') {
       return;
     }
 
@@ -1724,73 +2652,26 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const data = await res.json();
         if (data?.user) {
           applyServerUser(data.user);
-          if (data.user.partnerStatus === 'Approved') {
-            await refreshPartnerSpaceListings();
-          } else {
-            setPartnerManagedListings([]);
-            setPartnerListingsError(null);
-          }
+          setPartnerManagedListings([]);
+          setPartnerListingsError(null);
           await Promise.all([
             refreshHomeFeed().catch(() => {}),
             refreshFollowHandles(),
             refreshNotifications(),
             fetchMyPropertyRequests(),
           ]);
-          return;
         }
       }
     } catch {
-      // Fallback
-    }
-    if (mode === 'admin') {
-      setAccountType('admin');
-      setPartnerStatus('Not Applied');
-      setPartnerRole(null);
-      setPartnerRejectionReason(null);
-      setUser((prev) => ({
-        ...prev,
-        accountType: 'admin',
-        accountStatus: 'active',
-        ageVerified: true,
-      }));
-    } else if (mode === 'approved-partner') {
-      setAccountType('partner');
-      setPartnerStatus('Approved');
-      setPartnerRole(role || 'Landlord');
-      setPartnerRejectionReason(null);
-    } else if (mode === 'pending-partner') {
-      setAccountType('tenant');
-      setPartnerStatus('Pending Review');
-      setPartnerRole(role || 'Landlord');
-      setPartnerRejectionReason(null);
-    } else if (mode === 'new-onboarding') {
-      setAccountType('tenant');
-      setPartnerStatus('Not Applied');
-      setPartnerRole(null);
-      setPartnerRejectionReason(null);
-      setUser((prev) => ({
-        ...prev,
-        username: '',
-        avatarUrl: undefined,
-        interests: [],
-        onboardingCompleted: false,
-        onboardingStep: 'username',
-      }));
-    } else {
-      setAccountType('tenant');
-      setPartnerStatus('Not Applied');
-      setPartnerRole(null);
-      setPartnerRejectionReason(null);
+      // Do not escalate or mutate authenticated role state on failed server switch
     }
   };
 
   const setDemoPartnerStatus = async (status: PartnerVerificationStatus, role?: PartnerRole) => {
-    if (isSupabaseAuthConfigured()) {
+    if (!isDemoAuthAllowed() || status === 'Approved') {
       return;
     }
-    if (status === 'Approved') {
-      await switchDemoAccount('approved-partner', role || partnerRole || 'Landlord');
-    } else if (status === 'Pending Review') {
+    if (status === 'Pending Review') {
       await switchDemoAccount('pending-partner', role || partnerRole || 'Landlord');
     } else {
       await switchDemoAccount('tenant');
@@ -1798,6 +2679,17 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const createPartnerSpaceListing = async (payload: Record<string, unknown>): Promise<PropertyListing> => {
+    if (isSupabaseAuthConfigured() && supabase) {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (!uid) {
+        throw new Error('Approved partner session required to create listings.');
+      }
+      const created = await createPartnerSupabaseListing(uid, partnerRoleRef.current, payload);
+      setPartnerManagedListings((prev) => [created, ...prev]);
+      return created;
+    }
+
     const res = await fetch('/api/partner/listings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1816,6 +2708,20 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     id: string,
     patch: Partial<PropertyListing>
   ): Promise<PropertyListing> => {
+    if (isSupabaseAuthConfigured() && supabase) {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (!uid) {
+        throw new Error('Approved partner session required to update listings.');
+      }
+      const updated = await updatePartnerSupabaseListing(uid, id, patch);
+      setPartnerManagedListings((prev) => prev.map((item) => (item.id === id ? updated : item)));
+      setProperties((prev) =>
+        prev.map((item) => (item.id === id ? { ...item, ...updated } : item))
+      );
+      return updated;
+    }
+
     const res = await fetch(`/api/partner/listings/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -1836,6 +2742,18 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const deletePartnerSpaceListing = async (id: string): Promise<void> => {
+    if (isSupabaseAuthConfigured() && supabase) {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (!uid) {
+        throw new Error('Approved partner session required to remove listings.');
+      }
+      await deletePartnerSupabaseListing(uid, id);
+      setPartnerManagedListings((prev) => prev.filter((item) => item.id !== id));
+      setProperties((prev) => prev.filter((item) => item.id !== id));
+      return;
+    }
+
     const res = await fetch(`/api/partner/listings/${encodeURIComponent(id)}`, {
       method: 'DELETE',
       credentials: 'include',
@@ -1848,9 +2766,24 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setProperties((prev) => prev.filter((item) => item.id !== id));
   };
 
-  const sendMessage = (threadId: string, text: string) => {
+  const setActiveThreadId = useCallback((threadId: string | null) => {
+    setActiveThreadIdState(threadId);
+    if (!threadId) return;
+    setConversations((prev) =>
+      prev.map((c) => (c.id === threadId ? { ...c, unreadCount: 0 } : c))
+    );
+    if (isSupabaseAuthConfigured() && supabase && isValidUuid(threadId)) {
+      void supabase.auth.getSession().then(({ data }) => {
+        const uid = data.session?.user?.id;
+        if (uid) void markSupabaseThreadRead(uid, threadId);
+      });
+    }
+  }, []);
+
+  const sendMessage = async (threadId: string, text: string): Promise<void> => {
     const trimmed = text.trim();
     if (!trimmed) return;
+    const tempMsgId = `msg-${Date.now()}`;
     setConversations((prev) =>
       prev.map((thread) =>
         thread.id === threadId
@@ -1861,7 +2794,7 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               messages: [
                 ...thread.messages,
                 {
-                  id: `msg-${Date.now()}`,
+                  id: tempMsgId,
                   sender: 'me',
                   text: trimmed,
                   timestamp: 'Just now',
@@ -1871,19 +2804,72 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           : thread
       )
     );
+
+    if (isSupabaseAuthConfigured() && supabase) {
+      const rollbackMsg = () => {
+        setConversations((prev) =>
+          prev.map((thread) =>
+            thread.id === threadId
+              ? { ...thread, messages: thread.messages.filter((m) => m.id !== tempMsgId) }
+              : thread
+          )
+        );
+      };
+      const { data: sessionData } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (!uid) {
+        rollbackMsg();
+        throw new Error('Please sign in to send messages.');
+      }
+      const res = await sendSupabaseMessage(uid, threadId, trimmed);
+      if (res.error || !res.message) {
+        rollbackMsg();
+        throw new Error(res.error || 'Unable to send message right now.');
+      }
+      setConversations((prev) =>
+        prev.map((thread) =>
+          thread.id === threadId
+            ? {
+                ...thread,
+                messages: thread.messages.map((m) => (m.id === tempMsgId ? res.message! : m)),
+              }
+            : thread
+        )
+      );
+    }
   };
 
-  const startOrOpenThread: SyntoniaContextValue['startOrOpenThread'] = (participant) => {
-    const existing = conversations.find((c) => c.participantHandle === participant.handle);
+  const startOrOpenThread: SyntoniaContextValue['startOrOpenThread'] = async (participant) => {
+    const existing = conversationsRef.current.find(
+      (c) =>
+        (participant.targetUserId && c.targetUserId === participant.targetUserId) ||
+        c.participantHandle.toLowerCase() === participant.handle.toLowerCase()
+    );
     if (existing) {
-      setConversations((prev) =>
-        prev.map((c) => (c.id === existing.id ? { ...c, unreadCount: 0 } : c))
-      );
+      setActiveThreadId(existing.id);
       return existing.id;
     }
+
+    if (isSupabaseAuthConfigured() && supabase) {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (!uid) {
+        throw new Error('Please sign in to start a conversation.');
+      }
+      const res = await startOrOpenSupabaseConversation(uid, participant);
+      if (res.error || !res.conversationId) {
+        throw new Error(res.error || 'Unable to open conversation right now.');
+      }
+      const updatedConvs = await fetchSupabaseConversations(uid);
+      setConversations(updatedConvs);
+      setActiveThreadId(res.conversationId);
+      return res.conversationId;
+    }
+
     const newId = `chat-${Date.now()}`;
     const newThread: ConversationThread = {
       id: newId,
+      targetUserId: participant.targetUserId,
       participantName: participant.name,
       participantHandle: participant.handle,
       participantInitials: participant.initials,
@@ -1893,20 +2879,38 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       messages: [],
     };
     setConversations((prev) => [newThread, ...prev]);
+    setActiveThreadIdState(newId);
     return newId;
   };
 
-  const markAllNotificationsRead = () => {
+  const markAllNotificationsRead = async (): Promise<void> => {
     setNotifications((prev) => prev.map((n) => ({ ...n, isRead: true })));
-    fetch('/api/notifications/read-all', {
+    if (isSupabaseAuthConfigured() && supabase) {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (uid) {
+        const isAdminFlag = canAccessAdminDashboard({
+          isAuthenticated: isDemoAuthenticated,
+          accountType,
+          user,
+        });
+        await markAllSupabaseNotificationsRead(uid, isAdminFlag).catch(() => {});
+      }
+      return;
+    }
+    await fetch('/api/notifications/read-all', {
       method: 'POST',
       credentials: 'include',
     }).catch(() => {});
   };
 
-  const markNotificationRead = (id: string) => {
+  const markNotificationRead = async (id: string): Promise<void> => {
     setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, isRead: true } : n)));
-    fetch(`/api/notifications/${encodeURIComponent(id)}/read`, {
+    if (isSupabaseAuthConfigured()) {
+      await markSupabaseNotificationRead(id).catch(() => {});
+      return;
+    }
+    await fetch(`/api/notifications/${encodeURIComponent(id)}/read`, {
       method: 'PATCH',
       credentials: 'include',
     }).catch(() => {});
@@ -1995,6 +2999,8 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         updatePartnerSpaceListing,
         deletePartnerSpaceListing,
         conversations,
+        activeThreadId,
+        setActiveThreadId,
         sendMessage,
         startOrOpenThread,
         notifications,

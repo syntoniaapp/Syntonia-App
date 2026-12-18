@@ -10,6 +10,10 @@ interface NotificationDrawerProps {
   onClose: () => void;
 }
 
+function sanitizeInternalLink(url?: string): string {
+  return typeof url === 'string' && url.startsWith('/') && !url.startsWith('//') ? url : '/';
+}
+
 export const NotificationDrawer: React.FC<NotificationDrawerProps> = ({
   isOpen,
   onClose,
@@ -47,7 +51,7 @@ export const NotificationDrawer: React.FC<NotificationDrawerProps> = ({
           {unreadNotificationsCount > 0 && (
             <button
               type="button"
-              onClick={markAllNotificationsRead}
+              onClick={() => void markAllNotificationsRead()}
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full border border-slate-200 text-[11px] font-semibold text-slate-700 hover:border-[#0509F9] hover:text-[#0509F9] transition-colors cursor-pointer active:scale-95"
             >
               <CheckCheck className="w-3.5 h-3.5" />
@@ -84,9 +88,9 @@ export const NotificationDrawer: React.FC<NotificationDrawerProps> = ({
               transition={{ duration: 0.18, delay: Math.min(idx * 0.03, 0.18), ease: EASE_SMOOTH }}
             >
               <Link
-                to={notif.linkTo}
+                to={sanitizeInternalLink(notif.linkTo)}
                 onClick={() => {
-                  markNotificationRead(notif.id);
+                  void markNotificationRead(notif.id);
                   onClose();
                 }}
                 className={`block px-5 py-4 transition-colors hover:bg-slate-50 ${

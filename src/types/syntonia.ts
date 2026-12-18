@@ -106,6 +106,7 @@ export interface SocialPost {
   authorState: string;
   authorPulse: number;
   isOfficial?: boolean;
+  authorResolvable?: boolean;
   category: Exclude<CommunityCategory, 'All'>;
   feedScope: CommunityFeedTab[];
   content: string;
@@ -216,6 +217,7 @@ export interface PulseHistoryEntry {
 
 export interface RoommateProfile {
   id: string;
+  userId?: string;
   name: string;
   handle: string;
   initials: string;
@@ -266,6 +268,7 @@ export interface AdvocacyAttachment {
   thumbnailUrl?: string;
   mimeType?: string;
   sizeBytes?: number;
+  storagePath?: string;
 }
 
 export interface AdvocacyComplaint {
@@ -334,6 +337,7 @@ export interface ChatMessage {
 
 export interface ConversationThread {
   id: string;
+  targetUserId?: string;
   participantName: string;
   participantHandle: string;
   participantInitials: string;

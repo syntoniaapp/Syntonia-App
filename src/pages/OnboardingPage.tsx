@@ -53,6 +53,7 @@ import {
   checkUsernameAvailability,
   fetchEligibleCommunityAccounts,
   fetchFollowedProfileIds,
+  isMissingPublicProfilesViewError,
   isValidUuid,
   rankSuggestedAccountsByInterests,
   readValidatedAvatarFile,
@@ -826,20 +827,49 @@ export const OnboardingPage: React.FC = () => {
         const uniqueTargetIds = rawSelectedIds;
 
         if (uniqueTargetIds.length > 0) {
-          const { data: verifiedTargets, error: verifyErr } = await supabase
-            .from('profiles')
-            .select('id, username, account_status, age_verified, onboarding_completed')
+          let verifiedTargets: Array<{ id: string; username: string | null }> | null = null;
+          let verifyErr: {
+            code?: string | null;
+            message?: string | null;
+            details?: string | null;
+            hint?: string | null;
+          } | null = null;
+
+          const viewRes = await supabase
+            .from('public_profiles')
+            .select('id, username')
             .in('id', uniqueTargetIds);
+
+          if (viewRes.error && isMissingPublicProfilesViewError(viewRes.error)) {
+            const legacyRes = await supabase
+              .from('profiles')
+              .select('id, username, account_status, age_verified, onboarding_completed')
+              .in('id', uniqueTargetIds);
+            verifyErr = legacyRes.error;
+            verifiedTargets = Array.isArray(legacyRes.data)
+              ? legacyRes.data
+                  .filter(
+                    (row) =>
+                      row.account_status === 'active' &&
+                      row.age_verified === true &&
+                      row.onboarding_completed === true
+                  )
+                  .map((row) => ({ id: row.id, username: row.username }))
+              : null;
+          } else {
+            verifiedTargets = viewRes.data;
+            verifyErr = viewRes.error;
+          }
 
           if (verifyErr) {
             console.error('[Syntonía Onboarding] Failed to verify selected community profiles:', {
               code: verifyErr.code ?? null,
-              message: verifyErr.message,
+              message: verifyErr.message ?? 'Unknown query error',
               details: verifyErr.details ?? null,
               hint: verifyErr.hint ?? null,
             });
             setStepError(
-              `Unable to verify selected community accounts (${verifyErr.code || 'ERROR'}): ${verifyErr.message}`
+              `Unable to verify selected community accounts (${verifyErr.code || 'ERROR'}): ${verifyErr.message || 'Query failed'}`
             );
             return;
           }
@@ -851,10 +881,7 @@ export const OnboardingPage: React.FC = () => {
                   Boolean(row.id) &&
                   row.id !== uid &&
                   typeof row.username === 'string' &&
-                  row.username.trim().length > 0 &&
-                  row.account_status === 'active' &&
-                  row.age_verified === true &&
-                  row.onboarding_completed === true
+                  row.username.trim().length > 0
               )
               .map((row) => row.id)
           );

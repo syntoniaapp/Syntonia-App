@@ -10,6 +10,7 @@ import {
   FileSearch,
   Home,
   LogIn,
+  LogOut,
   MessageSquare,
   Search,
   ShieldAlert,
@@ -23,12 +24,14 @@ import { PageTransition, SPRING_TACTILE } from '../components/common/MotionPrimi
 import { NotificationDrawer } from '../components/notifications/NotificationDrawer';
 import { useSyntonia } from '../context/SyntoniaContext';
 import { useNavigationHistory } from '../context/NavigationHistoryContext';
+import { isSharedDemoAccount } from '../services/authService';
 
 export const AppShell: React.FC = () => {
   const {
     user,
     isVerifiedAdmin,
     isDemoAuthenticated,
+    logoutDemo,
     partnerStatus,
     unreadMessagesCount,
     unreadNotificationsCount,
@@ -40,6 +43,7 @@ export const AppShell: React.FC = () => {
   const { lastNavigationType } = useNavigationHistory();
   const isApprovedPartner = partnerStatus === 'Approved';
   const isAdmin = isVerifiedAdmin;
+  const isSharedDemoSession = isDemoAuthenticated && isSharedDemoAccount(user.email);
   const isHome = location.pathname === '/';
   const isPropertyDetail = /^\/properties\/[^/]+$/.test(location.pathname);
   const showShellBackButton = !isHome && !isPropertyDetail;
@@ -229,7 +233,9 @@ export const AppShell: React.FC = () => {
               <div className="min-w-0 flex-1">
                 <p className="text-sm font-semibold text-slate-900 truncate">{user.fullName}</p>
                 <p className="text-xs text-slate-500 truncate">
-                  @{user.username} · Pulse {user.pulseScore.toLocaleString()}
+                  {isSharedDemoSession
+                    ? `Shared Demo · @${user.username}`
+                    : `@${user.username} · Pulse ${user.pulseScore.toLocaleString()}`}
                 </p>
               </div>
             </NavLink>
@@ -388,6 +394,25 @@ export const AppShell: React.FC = () => {
         {/* Page Body with smooth route transition */}
         <main className="flex-1 pb-24 lg:pb-10">
           <div className="max-w-7xl mx-auto px-3.5 sm:px-6 lg:px-8 py-4 lg:py-7">
+            {isSharedDemoSession && (
+              <div className="mb-4 rounded-xl border border-blue-200 bg-[#EEF1FF]/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+                <p className="text-slate-700 leading-relaxed">
+                  <strong className="font-semibold text-[#0B1238]">Shared Demo Account:</strong>{' '}
+                  You are exploring Syntonía in a shared preview account with sample data, not a real customer profile.
+                </p>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await logoutDemo();
+                    navigate('/auth/login', { replace: true });
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white border border-slate-200 hover:border-[#0509F9] text-slate-800 font-semibold transition-colors cursor-pointer shrink-0"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Exit Demo</span>
+                </button>
+              </div>
+            )}
             {showShellBackButton && (
               <div className="mb-3 lg:mb-4">
                 <GlobalBackButton />

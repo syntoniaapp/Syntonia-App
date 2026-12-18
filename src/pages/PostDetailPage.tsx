@@ -33,6 +33,8 @@ import {
 } from '../components/common/MotionPrimitives';
 import { validateTextRule } from '../utils/validation';
 import { processAndUploadImage } from '../services/mediaService';
+import { isSupabaseAuthConfigured } from '../services/authService';
+import { isValidUuid } from '../services/onboardingService';
 
 export const PostDetailPage: React.FC = () => {
   const { id = '' } = useParams<{ id: string }>();
@@ -40,6 +42,7 @@ export const PostDetailPage: React.FC = () => {
   const {
     user,
     posts,
+    followedAccountIds,
     fetchPostById,
     toggleLikePost,
     toggleRepostPost,
@@ -66,6 +69,8 @@ export const PostDetailPage: React.FC = () => {
   const [commentImage, setCommentImage] = useState<string | undefined>(undefined);
   const [commentError, setCommentError] = useState<string | null>(null);
   const [submittingComment, setSubmittingComment] = useState(false);
+  const [followError, setFollowError] = useState<string | null>(null);
+  const [followPending, setFollowPending] = useState(false);
   const [shareFeedback, setShareFeedback] = useState(false);
 
   // Per-comment reply composer & expanded replies state
@@ -144,7 +149,14 @@ export const PostDetailPage: React.FC = () => {
     cleanUsername.toLowerCase() === user.username.toLowerCase() ||
     post.authorId === user.id ||
     post.authorId === 'current-user';
-  const isFollowingAuthor = isFollowingHandle(post.authorHandle) || Boolean(post.isFollowingAuthor);
+  const hasValidAuthorUuid = isValidUuid(post.authorId);
+  const canFollowAuthor =
+    !isOwnPost &&
+    (!isSupabaseAuthConfigured() || (hasValidAuthorUuid && post.authorResolvable !== false));
+  const isFollowingAuthor =
+    (hasValidAuthorUuid && followedAccountIds.includes(post.authorId)) ||
+    isFollowingHandle(post.authorHandle) ||
+    Boolean(post.isFollowingAuthor);
 
   const galleryImages =
     post.mediaImages && post.mediaImages.length > 0
@@ -606,13 +618,26 @@ export const PostDetailPage: React.FC = () => {
             </div>
           </div>
 
-          {!isOwnPost && (
+          {canFollowAuthor && (
             <motion.button
               type="button"
               whileTap={{ scale: 0.94 }}
               transition={SPRING_TACTILE}
-              onClick={() => void toggleFollowByUsername(cleanUsername)}
-              className={`shrink-0 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold transition-colors cursor-pointer ${
+              disabled={followPending}
+              onClick={async () => {
+                if (followPending) return;
+                setFollowError(null);
+                setFollowPending(true);
+                try {
+                  await toggleFollowByUsername(cleanUsername, {
+                    targetUserId: hasValidAuthorUuid ? post.authorId : undefined,
+                    onError: (message) => setFollowError(message),
+                  });
+                } finally {
+                  setFollowPending(false);
+                }
+              }}
+              className={`shrink-0 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
                 isFollowingAuthor
                   ? 'bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200'
                   : 'bg-[#0509F9] text-white hover:bg-[#0407d4]'
@@ -632,6 +657,8 @@ export const PostDetailPage: React.FC = () => {
             </motion.button>
           )}
         </div>
+
+        <FormFeedbackBanner type="error" message={followError} />
 
         {/* Full Post Text */}
         <p className="text-base sm:text-[17px] leading-relaxed text-slate-900 whitespace-pre-line break-words">

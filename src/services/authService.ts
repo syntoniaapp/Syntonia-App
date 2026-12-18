@@ -73,6 +73,18 @@ export function isSupabaseAuthConfigured(): boolean {
   return isSupabaseConfigured() && Boolean(supabase);
 }
 
+export function isDemoAuthAllowed(): boolean {
+  if (isSupabaseAuthConfigured()) {
+    return false;
+  }
+  const viteEnv =
+    typeof import.meta !== 'undefined' &&
+    (import.meta as unknown as { env?: Record<string, unknown> }).env
+      ? (import.meta as unknown as { env: Record<string, unknown> }).env
+      : undefined;
+  return viteEnv?.DEV === true && viteEnv?.VITE_ENABLE_DEMO_AUTH === 'true';
+}
+
 const LOCALHOST_HOSTNAMES = new Set(['localhost', '127.0.0.1', '0.0.0.0', '::1', '[::1]']);
 
 function parseValidExternalOrigin(rawUrl: string | undefined | null): string | null {
@@ -165,6 +177,9 @@ export function canAccessAdminDashboard(params: {
       user?.ageVerified === true &&
       isUserAccountStandingActive(user?.accountStatus, user?.suspendedUntil)
     );
+  }
+  if (!isDemoAuthAllowed()) {
+    return false;
   }
   return (
     user?.ageVerified !== false &&
@@ -734,6 +749,13 @@ export async function submitSignUp(input: AuthSignUpInput): Promise<AuthActionRe
     }
   }
 
+  if (!isDemoAuthAllowed()) {
+    return {
+      ok: false,
+      error: 'Account registration service is not configured for this environment.',
+    };
+  }
+
   try {
     const res = await fetch('/api/auth/register', {
       method: 'POST',
@@ -967,6 +989,13 @@ export async function submitLogin(input: AuthLoginInput): Promise<AuthActionResu
     }
   }
 
+  if (!isDemoAuthAllowed()) {
+    return {
+      ok: false,
+      error: 'Authentication service is not configured for this environment.',
+    };
+  }
+
   try {
     const res = await fetch('/api/auth/login', {
       method: 'POST',
@@ -1004,6 +1033,130 @@ export async function submitLogin(input: AuthLoginInput): Promise<AuthActionResu
     return {
       ok: false,
       error: 'Unable to reach Syntonía authentication service. Please try again.',
+    };
+  }
+}
+
+function readDemoLoginCredentials(): { email: string; password: string } {
+  const viteEnv =
+    typeof import.meta !== 'undefined' &&
+    (import.meta as unknown as { env?: Record<string, unknown> }).env
+      ? (import.meta as unknown as { env: Record<string, unknown> }).env
+      : undefined;
+
+  const rawEmail = typeof viteEnv?.VITE_DEMO_EMAIL === 'string' ? viteEnv.VITE_DEMO_EMAIL.trim() : '';
+  const rawPassword = typeof viteEnv?.VITE_DEMO_PASSWORD === 'string' ? viteEnv.VITE_DEMO_PASSWORD : '';
+
+  return {
+    email: rawEmail,
+    password: rawPassword,
+  };
+}
+
+export function isSharedDemoAccount(email?: string | null): boolean {
+  if (!isSupabaseAuthConfigured()) {
+    return false;
+  }
+  const { email: demoEmail } = readDemoLoginCredentials();
+  if (!demoEmail || !email) {
+    return false;
+  }
+  return email.trim().toLowerCase() === demoEmail.toLowerCase();
+}
+
+/**
+ * Signs a visitor into the dedicated non-privileged Supabase demo member account
+ * configured via VITE_DEMO_EMAIL and VITE_DEMO_PASSWORD.
+ */
+export async function submitDemoLogin(): Promise<AuthActionResult> {
+  if (!isSupabaseAuthConfigured() || !supabase) {
+    return {
+      ok: false,
+      error: 'Supabase authentication is not configured for this environment.',
+    };
+  }
+
+  const { email, password } = readDemoLoginCredentials();
+  if (!email || !password) {
+    return {
+      ok: false,
+      error:
+        'Demo login is not configured yet. Set VITE_DEMO_EMAIL and VITE_DEMO_PASSWORD to enable demo access.',
+    };
+  }
+
+  const emailCheck = validateEmail(email);
+  if (!emailCheck.valid) {
+    return {
+      ok: false,
+      error: 'Demo login configuration is invalid. Please check VITE_DEMO_EMAIL.',
+    };
+  }
+
+  try {
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: email.toLowerCase(),
+      password,
+    });
+
+    if (error || !data?.session) {
+      const msgLower = (error?.message || '').toLowerCase();
+      if (msgLower.includes('invalid login credentials') || msgLower.includes('invalid_credentials')) {
+        return {
+          ok: false,
+          error: 'Demo account credentials were rejected by Supabase Auth.',
+        };
+      }
+      if (msgLower.includes('email not confirmed')) {
+        return {
+          ok: false,
+          error: 'The configured demo account email has not been confirmed yet.',
+        };
+      }
+      return {
+        ok: false,
+        error: error?.message
+          ? `Unable to sign in to the demo account (${error.message}).`
+          : 'Unable to sign in to the demo account. Please try again.',
+      };
+    }
+
+    const hydrated = await fetchCurrentSupabaseUser(data.session);
+    if (hydrated.lockedError) {
+      return { ok: false, error: hydrated.lockedError };
+    }
+    if (!hydrated.user) {
+      return {
+        ok: false,
+        error:
+          hydrated.diagnosticError ||
+          'Demo account profile could not be loaded. Please try again later.',
+      };
+    }
+
+    // Defense-in-depth: never allow demo login to sign into admin, official staff, or partner accounts
+    if (
+      hydrated.user.accountType !== 'tenant' ||
+      hydrated.user.isOfficial ||
+      hydrated.user.partnerStatus === 'Approved'
+    ) {
+      await supabase.auth.signOut().catch(() => {});
+      return {
+        ok: false,
+        error:
+          'Demo access is restricted to standard member accounts and cannot open privileged accounts.',
+      };
+    }
+
+    return {
+      ok: true,
+      user: hydrated.user,
+      destination: resolvePostAuthDestination(hydrated.user),
+    };
+  } catch {
+    return {
+      ok: false,
+      error: 'Unable to reach Syntonía authentication service for demo login. Please try again.',
     };
   }
 }

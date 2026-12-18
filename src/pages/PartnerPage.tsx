@@ -34,7 +34,7 @@ import {
 } from '../utils/validation';
 import { FieldError } from '../components/common/ValidationMessage';
 import { PropertyImageManager } from '../components/common/MediaUploaders';
-import { isSupabaseAuthConfigured } from '../services/authService';
+import { isDemoAuthAllowed, isSupabaseAuthConfigured } from '../services/authService';
 import { fetchMyPartnerApplication } from '../services/partnerService';
 
 type PartnerTab = 'submit' | 'listings' | 'enquiries' | 'payments' | 'tenants' | 'reports';
@@ -399,13 +399,13 @@ export const PartnerPage: React.FC = () => {
           </p>
         </div>
 
-        {!supabaseActive ? (
+        {isDemoAuthAllowed() ? (
           <div className="bg-[#F6F7FB] border border-slate-200 rounded-xl p-3 space-y-1.5 shrink-0">
             <p className="text-[11px] font-semibold text-slate-600">
               Demo Verification State Preview:
             </p>
             <div className="flex flex-wrap gap-1.5">
-              {(['Not Applied', 'Pending Review', 'Approved'] as const).map((status) => {
+              {(['Not Applied', 'Pending Review'] as const).map((status) => {
                 const isSelected = partnerStatus === status;
                 return (
                   <button
@@ -429,14 +429,6 @@ export const PartnerPage: React.FC = () => {
                   </button>
                 );
               })}
-              {partnerStatus === 'Approved' && (
-                <Link
-                  to="/partner-space"
-                  className="px-3 py-1 rounded-full bg-[#0B1238] text-white text-[11px] font-semibold hover:bg-slate-800"
-                >
-                  Open Partner Space →
-                </Link>
-              )}
             </div>
           </div>
         ) : (

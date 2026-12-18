@@ -43,6 +43,11 @@ import {
 } from '../utils/validation';
 import { FieldError } from '../components/common/ValidationMessage';
 import { PropertyImageManager } from '../components/common/MediaUploaders';
+import { isSupabaseAuthConfigured } from '../services/authService';
+import {
+  fetchPartnerOpenRequestsRpc,
+  submitPartnerRequestResponseToSupabase,
+} from '../services/propertyService';
 
 const SAMPLE_DEMO_GALLERY: PropertyGalleryItem[] = [
   { id: 'sg-1', url: '/src/assets/images/lagos_apartment_living_1796466980891.jpg', caption: 'Living Area' },
@@ -232,6 +237,17 @@ export const PartnerSpacePage: React.FC = () => {
     setRequestsLoading(true);
     setRequestsError(null);
     try {
+      if (isSupabaseAuthConfigured()) {
+        const res = await fetchPartnerOpenRequestsRpc(user.id || '');
+        if (res.error) {
+          setRequestsError(res.error);
+          setPropertyRequests([]);
+        } else {
+          setPropertyRequests(res.requests);
+        }
+        return;
+      }
+
       const res = await fetch('/api/partner/property-requests', { credentials: 'include' });
       const data = await res.json();
       if (!res.ok) {
@@ -245,7 +261,7 @@ export const PartnerSpacePage: React.FC = () => {
     } finally {
       setRequestsLoading(false);
     }
-  }, [isApprovedPartner]);
+  }, [isApprovedPartner, user.id]);
 
   useEffect(() => {
     refreshPartnerSpaceListings();
@@ -506,6 +522,23 @@ export const PartnerSpacePage: React.FC = () => {
               images: matchForm.images,
             };
 
+      if (isSupabaseAuthConfigured()) {
+        await submitPartnerRequestResponseToSupabase({
+          partnerId: user.id || '',
+          partnerRole,
+          requestId: respondingRequest.id,
+          payload,
+          ownedListings: partnerManagedListings,
+        });
+        setRespondingRequest(null);
+        setActionFeedback(
+          `Matching property submitted for ${respondingRequest.referenceId}. Syntonía Administration has been notified.`
+        );
+        await fetchPartnerRequests();
+        setTimeout(() => setActionFeedback(null), 5000);
+        return;
+      }
+
       const res = await fetch(
         `/api/partner/property-requests/${encodeURIComponent(respondingRequest.id)}/respond`,
         {
@@ -527,8 +560,10 @@ export const PartnerSpacePage: React.FC = () => {
       );
       await fetchPartnerRequests();
       setTimeout(() => setActionFeedback(null), 5000);
-    } catch {
-      setMatchError('Network error while submitting matching property.');
+    } catch (err) {
+      setMatchError(
+        err instanceof Error ? err.message : 'Network error while submitting matching property.'
+      );
     } finally {
       setSubmittingMatch(false);
     }
@@ -622,6 +657,7 @@ export const PartnerSpacePage: React.FC = () => {
       </section>
 
       <FormFeedbackBanner type="success" message={actionFeedback} />
+      <FormFeedbackBanner type="error" message={partnerListingsError} />
 
       {/* Compact Stats */}
       <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">

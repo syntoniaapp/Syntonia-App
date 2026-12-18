@@ -115,9 +115,9 @@ export const VALIDATION_CONFIG = {
     },
     socialPost: {
       label: 'Post',
-      minWords: 10,
+      minWords: 3,
       maxWords: 400,
-      minChars: 25,
+      minChars: 6,
       maxChars: 3000,
       required: true,
     },

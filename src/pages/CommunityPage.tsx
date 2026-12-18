@@ -13,8 +13,9 @@ import { useSyntonia } from '../context/SyntoniaContext';
 import { DEMO_TRENDING_TOPICS } from '../data/communityData';
 import { CommunityCategory, CommunityFeedTab } from '../types/syntonia';
 import { SocialPostCard } from '../components/community/SocialPostCard';
-import { EASE_SMOOTH, SPRING_TACTILE } from '../components/common/MotionPrimitives';
+import { EASE_SMOOTH, FormFeedbackBanner, SPRING_TACTILE } from '../components/common/MotionPrimitives';
 import { SocialPostSkeleton } from '../components/common/Skeletons';
+import { validateTextRule } from '../utils/validation';
 
 const FEED_TABS: { id: CommunityFeedTab; label: string }[] = [
   { id: 'for-you', label: 'For You' },
@@ -68,6 +69,9 @@ export const CommunityPage: React.FC = () => {
   const [draftCategory, setDraftCategory] = useState<Exclude<CommunityCategory, 'All'>>('Education');
   const [draftHashtags, setDraftHashtags] = useState('#Syntonia');
   const [attachVideoPlaceholder, setAttachVideoPlaceholder] = useState(false);
+  const [posting, setPosting] = useState(false);
+  const [postError, setPostError] = useState<string | null>(null);
+  const [followError, setFollowError] = useState<string | null>(null);
 
   const visiblePosts = useMemo(() => {
     return posts.filter((post) => {
@@ -87,20 +91,36 @@ export const CommunityPage: React.FC = () => {
     });
   }, [activeHashtag, feedTab, posts, topicFilter]);
 
-  const handlePublish = (e: React.FormEvent) => {
+  const handlePublish = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!draftText.trim()) return;
+    if (posting) return;
+    setPostError(null);
+
+    const check = validateTextRule('socialPost', draftText);
+    if (!check.valid) {
+      setPostError(check.error || 'Post must contain at least 3 words.');
+      return;
+    }
+
     const parsedTags = draftHashtags
       .split(/\s+/)
       .map((t) => (t ? (t.startsWith('#') ? t : `#${t}`) : ''))
       .filter(Boolean);
 
-    createPost({
-      content: draftText,
+    setPosting(true);
+    const result = await createPost({
+      content: check.cleanedText || draftText.trim(),
       category: draftCategory,
       hashtags: parsedTags,
       hasVideoPlaceholder: attachVideoPlaceholder,
     });
+    setPosting(false);
+
+    if (!result.ok) {
+      setPostError(result.error || 'Unable to publish post right now. Please try again.');
+      return;
+    }
+
     setDraftText('');
     setAttachVideoPlaceholder(false);
     setSearchParams({}, { replace: true });
@@ -165,11 +185,16 @@ export const CommunityPage: React.FC = () => {
               <textarea
                 rows={3}
                 value={draftText}
-                onChange={(e) => setDraftText(e.target.value)}
+                onChange={(e) => {
+                  setDraftText(e.target.value);
+                  if (postError) setPostError(null);
+                }}
                 placeholder="Share an opportunity, campus update, opinion, or housing tip..."
                 className="w-full p-3 rounded-xl bg-[#F6F7FB] border border-slate-200 focus:bg-white focus:border-[#0509F9] focus:outline-none text-sm resize-none"
               />
             </div>
+
+            <FormFeedbackBanner type="error" message={postError} />
 
             <div className="flex flex-wrap items-center justify-between gap-3 pl-0 sm:pl-13">
               <div className="flex flex-wrap items-center gap-2">
@@ -214,11 +239,11 @@ export const CommunityPage: React.FC = () => {
                 type="submit"
                 whileTap={{ scale: 0.96 }}
                 transition={SPRING_TACTILE}
-                disabled={!draftText.trim()}
+                disabled={!draftText.trim() || posting}
                 className="inline-flex items-center gap-1.5 h-9 px-4 rounded-xl bg-[#0509F9] text-white text-xs font-semibold hover:bg-[#0407d4] disabled:opacity-50 transition-colors cursor-pointer"
               >
                 <Send className="w-3.5 h-3.5" />
-                <span>Post</span>
+                <span>{posting ? 'Posting...' : 'Post'}</span>
               </motion.button>
             </div>
           </form>
@@ -345,6 +370,7 @@ export const CommunityPage: React.FC = () => {
           <h2 className="font-display font-bold text-base text-slate-900">
             Suggested Accounts
           </h2>
+          <FormFeedbackBanner type="error" message={followError} />
           <div className="space-y-3">
             {suggestedAccounts.map((acc) => (
               <div
@@ -373,7 +399,10 @@ export const CommunityPage: React.FC = () => {
                   type="button"
                   whileTap={{ scale: 0.94 }}
                   transition={SPRING_TACTILE}
-                  onClick={() => void toggleFollowAccount(acc.id)}
+                  onClick={() => {
+                    setFollowError(null);
+                    void toggleFollowAccount(acc.id, (msg) => setFollowError(msg));
+                  }}
                   className={`shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
                     acc.isFollowing
                       ? 'bg-slate-100 text-slate-800 hover:bg-slate-200'

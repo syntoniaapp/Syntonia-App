@@ -21,6 +21,8 @@ import { ImageWithFallback } from '../common/ImageWithFallback';
 import { CollapsePanel, EASE_SMOOTH, SPRING_TACTILE } from '../common/MotionPrimitives';
 import { FieldError } from '../common/ValidationMessage';
 import { validateTextRule } from '../../utils/validation';
+import { isSupabaseAuthConfigured } from '../../services/authService';
+import { isValidUuid } from '../../services/onboardingService';
 
 interface SocialPostCardProps {
   post: SocialPost;
@@ -35,6 +37,7 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
 }) => {
   const {
     user,
+    followedAccountIds,
     toggleLikePost,
     toggleRepostPost,
     toggleBookmarkPost,
@@ -49,6 +52,8 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
   const [showComments, setShowComments] = useState(false);
   const [commentInput, setCommentInput] = useState('');
   const [commentError, setCommentError] = useState('');
+  const [followError, setFollowError] = useState<string | null>(null);
+  const [followPending, setFollowPending] = useState(false);
   const [shareFeedback, setShareFeedback] = useState(false);
   const navigate = useNavigate();
 
@@ -57,7 +62,15 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
     cleanUsername.toLowerCase() === user.username.toLowerCase() ||
     post.authorId === user.id ||
     post.authorId === 'current-user';
-  const isFollowingAuthor = isFollowingHandle(post.authorHandle) || Boolean(post.isFollowingAuthor);
+  const hasValidAuthorUuid = isValidUuid(post.authorId);
+  const canFollowAuthor =
+    !hideFollowButton &&
+    !isOwnPost &&
+    (!isSupabaseAuthConfigured() || (hasValidAuthorUuid && post.authorResolvable !== false));
+  const isFollowingAuthor =
+    (hasValidAuthorUuid && followedAccountIds.includes(post.authorId)) ||
+    isFollowingHandle(post.authorHandle) ||
+    Boolean(post.isFollowingAuthor);
   const profilePath = `/u/${encodeURIComponent(cleanUsername)}`;
   const postDetailPath = `/post/${encodeURIComponent(post.id)}`;
 
@@ -219,16 +232,32 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
               </p>
             </div>
 
-            {!hideFollowButton && !isOwnPost && (
+            {canFollowAuthor && (
               <motion.button
                 type="button"
                 whileTap={{ scale: 0.93 }}
                 transition={SPRING_TACTILE}
-                onClick={(e) => {
+                disabled={followPending}
+                onClick={async (e) => {
                   e.stopPropagation();
-                  void toggleFollowByUsername(cleanUsername);
+                  if (followPending) return;
+                  setFollowError(null);
+                  setFollowPending(true);
+                  try {
+                    await toggleFollowByUsername(cleanUsername, {
+                      targetUserId: hasValidAuthorUuid ? post.authorId : undefined,
+                      onError: (message) => {
+                        setFollowError(message);
+                        window.setTimeout(() => {
+                          setFollowError((prev) => (prev === message ? null : prev));
+                        }, 4500);
+                      },
+                    });
+                  } finally {
+                    setFollowPending(false);
+                  }
                 }}
-                className={`shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold transition-colors cursor-pointer ${
+                className={`shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
                   isFollowingAuthor
                     ? 'bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200'
                     : 'bg-[#0509F9] text-white hover:bg-[#0407d4]'
@@ -264,6 +293,17 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
               </motion.button>
             )}
           </div>
+
+          {followError && (
+            <p
+              role="alert"
+              data-no-post-nav="true"
+              onClick={(e) => e.stopPropagation()}
+              className="mt-1.5 text-[11px] font-medium text-rose-600"
+            >
+              {followError}
+            </p>
+          )}
 
           <p className="mt-2 text-sm sm:text-[15px] leading-relaxed text-slate-800 whitespace-pre-line break-words">
             {renderInteractiveContent(post.content)}

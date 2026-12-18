@@ -18,6 +18,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DATA_DIR = path.resolve(__dirname, '.data');
 const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
+const PRIVATE_UPLOADS_DIR = path.resolve(DATA_DIR, 'private-uploads');
 const STORE_PATH = path.join(DATA_DIR, 'syntonia-store.json');
 
 type PartnerStatus = 'Not Applied' | 'Pending Review' | 'Under Verification' | 'Approved';
@@ -256,6 +257,7 @@ interface StoreState {
   posts: ServerSocialPost[];
   propertyRequests: ServerPropertyRequest[];
   notifications: ServerNotification[];
+  evidenceFiles?: Record<string, string>; // filename -> uploader userId
 }
 
 const SESSION_COOKIE = 'syntonia_sid';
@@ -1108,7 +1110,17 @@ function parseCookies(cookieHeader?: string): Record<string, string> {
   return result;
 }
 
+function isDemoAuthEnabled(): boolean {
+  return (
+    process.env.NODE_ENV === 'development' &&
+    process.env.ENABLE_DEMO_AUTH === 'true'
+  );
+}
+
 function getExplicitSessionUser(req: Request): ServerUserRecord | null {
+  if (!isDemoAuthEnabled()) {
+    return null;
+  }
   const cookies = parseCookies(req.headers.cookie);
   const sid = cookies[SESSION_COOKIE];
   if (!sid || sid === LOGGED_OUT_TOKEN) return null;
@@ -1148,23 +1160,48 @@ function validateSameOrigin(req: Request, res: Response, next: NextFunction): vo
     next();
     return;
   }
+  const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim();
+  const appUrlHost = (() => {
+    try {
+      return process.env.APP_URL ? new URL(process.env.APP_URL).host : '';
+    } catch {
+      return '';
+    }
+  })();
+
   const origin = req.headers.origin;
-  if (!origin) {
-    next();
+  if (origin) {
+    try {
+      const originHost = new URL(origin).host;
+      if (originHost === reqHost || (appUrlHost && originHost === appUrlHost)) {
+        next();
+        return;
+      }
+    } catch {
+      // Reject malformed origin
+    }
+    res.status(403).json({ error: 'Cross-origin request rejected.' });
     return;
   }
-  try {
-    const originHost = new URL(origin).host;
-    const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
-    const appUrlHost = process.env.APP_URL ? new URL(process.env.APP_URL).host : '';
-    if (originHost === reqHost || (appUrlHost && originHost === appUrlHost)) {
-      next();
-      return;
+
+  const referer = req.headers.referer;
+  if (referer) {
+    try {
+      const refererHost = new URL(referer).host;
+      if (refererHost === reqHost || (appUrlHost && refererHost === appUrlHost)) {
+        next();
+        return;
+      }
+    } catch {
+      // Reject malformed referer
     }
-  } catch {
-    // Reject malformed origin
+    res.status(403).json({ error: 'Cross-origin request rejected.' });
+    return;
   }
-  res.status(403).json({ error: 'Cross-origin request rejected.' });
+
+  next();
 }
 
 function requireAuth(req: Request, res: Response, next: NextFunction): void {
@@ -1715,16 +1752,45 @@ function dispatchPropertyRequestNotifications(requestRecord: ServerPropertyReque
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  fs.mkdirSync(path.resolve(PRIVATE_UPLOADS_DIR, 'advocacy-evidence'), { recursive: true });
 
   app.use(
     '/uploads',
-    (_req, res, next) => {
+    (req, res, next) => {
+      if (req.path.startsWith('/advocacy-evidence')) {
+        res.status(403).json({ error: 'Direct public access to advocacy evidence is forbidden.' });
+        return;
+      }
       res.setHeader('X-Content-Type-Options', 'nosniff');
       next();
     },
     express.static(UPLOADS_DIR, { maxAge: '7d' })
   );
+
+  // Authenticated access to private advocacy evidence files
+  app.get('/api/advocacy/evidence/:filename', requireAuth, (req, res) => {
+    const authUser = (req as Request & { authUser: ServerUserRecord }).authUser;
+    const safeName = path.basename(String(req.params.filename || '').trim());
+    if (!/^[a-z0-9_.-]+$/i.test(safeName)) {
+      res.status(400).json({ error: 'Invalid file identifier.' });
+      return;
+    }
+    const ownerId = store.evidenceFiles?.[safeName];
+    if (authUser.accountType !== 'admin' && ownerId !== authUser.id) {
+      res.status(403).json({ error: 'Forbidden: You do not have permission to view this evidence file.' });
+      return;
+    }
+    const privateDir = path.resolve(PRIVATE_UPLOADS_DIR, 'advocacy-evidence');
+    const targetPath = path.resolve(privateDir, safeName);
+    if (!targetPath.startsWith(privateDir + path.sep) || !fs.existsSync(targetPath)) {
+      res.status(404).json({ error: 'Evidence file not found.' });
+      return;
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.sendFile(targetPath);
+  });
 
   // Authenticated raw media upload endpoint supporting images, MP4/WebM videos, and PDF evidence
   app.post(
@@ -1745,6 +1811,16 @@ async function startServer() {
       ];
       if (!allowedKinds.includes(kindHeader)) {
         res.status(400).json({ error: 'Invalid media category.' });
+        return;
+      }
+      if (
+        kindHeader === 'property-image' &&
+        authUser.partnerStatus !== 'Approved' &&
+        authUser.accountType !== 'admin'
+      ) {
+        res.status(403).json({
+          error: 'Forbidden: Only approved Syntonía partner accounts can upload property images.',
+        });
         return;
       }
 
@@ -1807,8 +1883,10 @@ async function startServer() {
       }
 
       const ext = extensionForMime(detectedMime);
-      const bucketDir = path.resolve(UPLOADS_DIR, bucketFolder);
-      if (!bucketDir.startsWith(UPLOADS_DIR + path.sep)) {
+      const isPrivateEvidence = kindHeader === 'advocacy-evidence';
+      const baseRoot = isPrivateEvidence ? PRIVATE_UPLOADS_DIR : UPLOADS_DIR;
+      const bucketDir = path.resolve(baseRoot, bucketFolder);
+      if (!bucketDir.startsWith(baseRoot + path.sep)) {
         res.status(400).json({ error: 'Invalid upload destination.' });
         return;
       }
@@ -1822,8 +1900,15 @@ async function startServer() {
       }
 
       fs.writeFileSync(targetPath, buf);
+      if (isPrivateEvidence) {
+        store.evidenceFiles = store.evidenceFiles || {};
+        store.evidenceFiles[safeFilename] = authUser.id;
+        persistStore(store);
+      }
       res.status(201).json({
-        url: `/uploads/${bucketFolder}/${safeFilename}`,
+        url: isPrivateEvidence
+          ? `/api/advocacy/evidence/${safeFilename}`
+          : `/uploads/${bucketFolder}/${safeFilename}`,
         mimeType: detectedMime,
         sizeBytes: buf.length,
         storagePath: `${authUser.id}/${bucketFolder}/${safeFilename}`,
@@ -1840,6 +1925,10 @@ async function startServer() {
 
   // ---------------- AUTH, ONBOARDING & SESSION ----------------
   app.get('/api/auth/me', (req, res) => {
+    if (!isDemoAuthEnabled()) {
+      res.json({ user: null, authenticated: false });
+      return;
+    }
     const cookies = parseCookies(req.headers.cookie);
     const sid = cookies[SESSION_COOKIE];
     if (!sid || sid === LOGGED_OUT_TOKEN) {
@@ -1892,11 +1981,27 @@ async function startServer() {
   });
 
   app.post('/api/auth/login', (req, res) => {
+    if (!isDemoAuthEnabled()) {
+      res.status(403).json({
+        code: 'DEMO_AUTH_DISABLED',
+        error: 'Local demo login is disabled in this environment.',
+      });
+      return;
+    }
+
     const identifierRaw = String(req.body?.identifier || req.body?.email || '').trim();
     const password = String(req.body?.password || '');
 
     if (!identifierRaw) {
       res.status(400).json({ error: 'Enter your email address or phone number.' });
+      return;
+    }
+
+    if (!password) {
+      res.status(400).json({
+        code: 'PASSWORD_REQUIRED',
+        error: 'Enter your password to log in.',
+      });
       return;
     }
 
@@ -1919,14 +2024,12 @@ async function startServer() {
       return;
     }
 
-    if (matched.passwordHash) {
-      if (!password || !verifyPasswordScrypt(password, matched.passwordHash)) {
-        res.status(401).json({
-          code: 'WRONG_PASSWORD',
-          error: 'Incorrect password. Please check your password and try again.',
-        });
-        return;
-      }
+    if (!matched.passwordHash || !verifyPasswordScrypt(password, matched.passwordHash)) {
+      res.status(401).json({
+        code: 'WRONG_PASSWORD',
+        error: 'Incorrect password. Please check your password and try again.',
+      });
+      return;
     }
 
     setSessionCookie(req, res, matched.id);
@@ -1934,6 +2037,13 @@ async function startServer() {
   });
 
   app.post('/api/auth/register', (req, res) => {
+    if (!isDemoAuthEnabled()) {
+      res.status(403).json({
+        code: 'DEMO_AUTH_DISABLED',
+        error: 'Local demo registration is disabled in this environment.',
+      });
+      return;
+    }
     const firstName = String(req.body?.firstName || '').trim().slice(0, 60);
     const lastName = String(req.body?.lastName || '').trim().slice(0, 60);
     const combinedName =
@@ -2022,7 +2132,7 @@ async function startServer() {
       followersCount: 0,
       followingCount: 0,
       roommateSearchActive: false,
-      showLikedPostsPublicly: true,
+      showLikedPostsPublicly: false,
       promoCodeUsed,
       accountType: 'tenant',
       partnerStatus: 'Not Applied',
@@ -2131,7 +2241,27 @@ async function startServer() {
   });
 
   app.post('/api/auth/switch-account', (req, res) => {
+    if (!isDemoAuthEnabled()) {
+      res.status(403).json({
+        code: 'DEMO_AUTH_DISABLED',
+        error: 'Demo account switching is disabled.',
+      });
+      return;
+    }
+
     const mode = String(req.body?.mode || 'tenant');
+    if (
+      mode === 'admin' ||
+      mode === 'approved-partner' ||
+      mode === 'approved-partner-abuja'
+    ) {
+      res.status(403).json({
+        code: 'PRIVILEGED_SWITCH_FORBIDDEN',
+        error: 'Privileged admin and partner sessions cannot be issued through account switching.',
+      });
+      return;
+    }
+
     if (mode === 'new-onboarding') {
       const existingPreviewIdx = store.users.findIndex((u) => u.id === 'user-onboarding-preview');
       const freshPreviewUser: ServerUserRecord = {
@@ -2167,35 +2297,6 @@ async function startServer() {
       persistStore(store);
       setSessionCookie(req, res, freshPreviewUser.id);
       res.json({ user: sanitizeSessionUser(freshPreviewUser) });
-      return;
-    }
-    if (mode === 'admin') {
-      const adminUser = store.users.find((u) => u.id === 'user-admin-demo')!;
-      adminUser.onboardingCompleted = true;
-      adminUser.onboardingStep = 'completed';
-      setSessionCookie(req, res, adminUser.id);
-      res.json({ user: sanitizeSessionUser(adminUser) });
-      return;
-    }
-    if (mode === 'approved-partner') {
-      const partnerUser = store.users.find((u) => u.id === 'user-partner-demo')!;
-      partnerUser.accountType = 'partner';
-      partnerUser.partnerStatus = 'Approved';
-      partnerUser.partnerRole = (req.body?.role as PartnerRole) || 'Landlord';
-      partnerUser.onboardingCompleted = true;
-      partnerUser.onboardingStep = 'completed';
-      persistStore(store);
-      setSessionCookie(req, res, partnerUser.id);
-      res.json({ user: sanitizeSessionUser(partnerUser) });
-      return;
-    }
-    if (mode === 'approved-partner-abuja') {
-      const abujaPartner = store.users.find((u) => u.id === 'user-partner-abuja')!;
-      abujaPartner.onboardingCompleted = true;
-      abujaPartner.onboardingStep = 'completed';
-      persistStore(store);
-      setSessionCookie(req, res, abujaPartner.id);
-      res.json({ user: sanitizeSessionUser(abujaPartner) });
       return;
     }
     if (mode === 'pending-partner') {
@@ -2293,7 +2394,7 @@ async function startServer() {
 
   // ---------------- HOMEPAGE FEED & SOCIAL ----------------
   app.get('/api/feed/home', (req, res) => {
-    const viewer = getExplicitSessionUser(req) || store.users.find((u) => u.id === 'user-tenant-demo')!;
+    const viewer = getExplicitSessionUser(req);
     const userState = viewer?.state?.toLowerCase() || 'lagos';
     const userCity = viewer?.city?.toLowerCase() || '';
 
@@ -2321,7 +2422,7 @@ async function startServer() {
   });
 
   app.get('/api/posts', (req, res) => {
-    const viewer = getExplicitSessionUser(req) || store.users.find((u) => u.id === 'user-tenant-demo')!;
+    const viewer = getExplicitSessionUser(req);
     const sorted = [...store.posts]
       .sort((a, b) => b.createdTimestamp - a.createdTimestamp)
       .map((post) => hydratePostForUser(post, viewer));
@@ -2329,7 +2430,7 @@ async function startServer() {
   });
 
   app.get('/api/posts/:id', (req, res) => {
-    const viewer = getExplicitSessionUser(req) || store.users.find((u) => u.id === 'user-tenant-demo')!;
+    const viewer = getExplicitSessionUser(req);
     const post = store.posts.find((p) => p.id === req.params.id);
     if (!post) {
       res.status(404).json({ error: 'Post not found.' });
@@ -2666,7 +2767,11 @@ async function startServer() {
 
   // ---------------- PUBLIC USER PROFILES & FOLLOW GRAPH ----------------
   app.get('/api/users/following/handles', (req, res) => {
-    const viewer = getExplicitSessionUser(req) || store.users.find((u) => u.id === 'user-tenant-demo')!;
+    const viewer = getExplicitSessionUser(req);
+    if (!viewer) {
+      res.json({ handles: [] });
+      return;
+    }
     const followedUserIds = store.followEdges
       .filter(([f]) => f === viewer.id)
       .map(([, t]) => t);
@@ -3181,12 +3286,32 @@ async function startServer() {
       return;
     }
 
+    const allowedCategories: PropertyCategory[] = ['apartments', 'shortlets', 'offices', 'shops'];
+    const allowedDurations: ServerPropertyListing['duration'][] = ['per annum', 'per night', 'per month'];
+    const allowedFurnishings: ServerPropertyListing['furnishing'][] = ['Furnished', 'Semi-Furnished', 'Unfurnished'];
+
+    const nextCategory = allowedCategories.includes(body.category) ? body.category : null;
+    if (body.category !== undefined && !nextCategory) {
+      res.status(400).json({ error: 'Invalid property category.' });
+      return;
+    }
+    const nextDuration = allowedDurations.includes(body.duration) ? body.duration : null;
+    if (body.duration !== undefined && !nextDuration) {
+      res.status(400).json({ error: 'Invalid rental duration.' });
+      return;
+    }
+    const nextFurnishing = allowedFurnishings.includes(body.furnishing) ? body.furnishing : null;
+    if (body.furnishing !== undefined && !nextFurnishing) {
+      res.status(400).json({ error: 'Invalid furnishing status.' });
+      return;
+    }
+
     const created: ServerPropertyListing = {
       id: `prop-partner-${Date.now()}`,
       referenceId: `SYN-${String(body.state || 'LAG').slice(0, 3).toUpperCase()}-${Math.floor(5000 + Math.random() * 4000)}`,
       ownerId: user.id,
       title: titleCheck.cleanedText || String(body.title).trim(),
-      category: body.category || 'apartments',
+      category: nextCategory || 'apartments',
       propertyType: String(body.propertyType || 'Serviced Flat').slice(0, 60),
       description: descCheck.cleanedText || String(body.description).trim(),
       state: String(body.state || 'Lagos'),
@@ -3194,14 +3319,14 @@ async function startServer() {
       neighbourhood: neighCheck.cleanedText || String(body.neighbourhood).trim().slice(0, 80),
       addressDescription: String(body.addressDescription || body.neighbourhood).trim().slice(0, 260),
       priceNaira: priceCheck.value,
-      duration: body.duration || 'per annum',
+      duration: nextDuration || 'per annum',
       availability: 'Available',
       verifiedBySyntonia: false,
       bedrooms: bedroomsCheck.value ?? 0,
       bathrooms: bathroomsCheck.value ?? 1,
       toilets: toiletsCheck.value ?? 1,
       parkingSpaces: parkingCheck.value ?? 0,
-      furnishing: body.furnishing || 'Unfurnished',
+      furnishing: nextFurnishing || 'Unfurnished',
       electricityInfo: String(body.electricityInfo || 'Prepaid meter').slice(0, 120),
       waterSupply: String(body.waterSupply || 'Treated borehole').slice(0, 120),
       securityInfo: String(body.securityInfo || 'Gated estate security').slice(0, 120),
@@ -3239,27 +3364,86 @@ async function startServer() {
     }
 
     const patch = req.body || {};
+    let nextTitle = current.title;
     if (patch.title !== undefined) {
       const titleCheck = validateTextRule('propertyTitle', String(patch.title));
       if (!titleCheck.valid) {
         res.status(400).json({ error: titleCheck.error });
         return;
       }
+      nextTitle = titleCheck.cleanedText || String(patch.title).trim().slice(0, 180);
     }
+
+    let nextNeighbourhood = current.neighbourhood;
+    if (patch.neighbourhood !== undefined) {
+      const neighCheck = validateTextRule('locationText', String(patch.neighbourhood));
+      if (!neighCheck.valid) {
+        res.status(400).json({ error: 'Enter a valid neighbourhood or estate name.' });
+        return;
+      }
+      nextNeighbourhood = neighCheck.cleanedText || String(patch.neighbourhood).trim().slice(0, 80);
+    }
+
+    let nextDescription = current.description;
     if (patch.description !== undefined) {
       const descCheck = validateTextRule('propertyDescription', String(patch.description));
       if (!descCheck.valid) {
         res.status(400).json({ error: descCheck.error });
         return;
       }
+      nextDescription = descCheck.cleanedText || String(patch.description).trim().slice(0, 3500);
     }
+
+    let nextPrice = current.priceNaira;
     if (patch.priceNaira !== undefined) {
       const priceCheck = validateNumberRule('propertyPrice', patch.priceNaira);
-      if (!priceCheck.valid) {
+      if (!priceCheck.valid || typeof priceCheck.value !== 'number') {
         res.status(400).json({ error: priceCheck.error });
         return;
       }
+      nextPrice = priceCheck.value;
     }
+
+    let nextBedrooms = current.bedrooms;
+    if (patch.bedrooms !== undefined) {
+      const bedCheck = validateNumberRule('bedrooms', patch.bedrooms);
+      if (!bedCheck.valid || typeof bedCheck.value !== 'number') {
+        res.status(400).json({ error: bedCheck.error });
+        return;
+      }
+      nextBedrooms = bedCheck.value;
+    }
+
+    let nextBathrooms = current.bathrooms;
+    if (patch.bathrooms !== undefined) {
+      const bathCheck = validateNumberRule('bathrooms', patch.bathrooms);
+      if (!bathCheck.valid || typeof bathCheck.value !== 'number') {
+        res.status(400).json({ error: bathCheck.error });
+        return;
+      }
+      nextBathrooms = bathCheck.value;
+    }
+
+    const allowedAvailability: ServerPropertyListing['availability'][] = ['Available', 'Rented', 'Unavailable'];
+    let nextAvailability = current.availability;
+    if (patch.availability !== undefined) {
+      if (!allowedAvailability.includes(patch.availability)) {
+        res.status(400).json({ error: 'Invalid property availability value.' });
+        return;
+      }
+      nextAvailability = patch.availability;
+    }
+
+    const allowedFurnishings: ServerPropertyListing['furnishing'][] = ['Furnished', 'Semi-Furnished', 'Unfurnished'];
+    let nextFurnishing = current.furnishing;
+    if (patch.furnishing !== undefined) {
+      if (!allowedFurnishings.includes(patch.furnishing)) {
+        res.status(400).json({ error: 'Invalid furnishing status.' });
+        return;
+      }
+      nextFurnishing = patch.furnishing;
+    }
+
     let nextImages = current.images;
     if (Array.isArray(patch.images)) {
       const sanitizedPatchImages = sanitizeListingImages(patch.images);
@@ -3276,17 +3460,14 @@ async function startServer() {
 
     const updated: ServerPropertyListing = {
       ...current,
-      title: patch.title !== undefined ? String(patch.title).trim().slice(0, 180) : current.title,
-      neighbourhood:
-        patch.neighbourhood !== undefined ? String(patch.neighbourhood).trim().slice(0, 80) : current.neighbourhood,
-      priceNaira:
-        patch.priceNaira !== undefined ? Number(patch.priceNaira) : current.priceNaira,
-      description:
-        patch.description !== undefined ? String(patch.description).trim().slice(0, 3500) : current.description,
-      availability: patch.availability || current.availability,
-      bedrooms: patch.bedrooms !== undefined ? Math.max(0, Number(patch.bedrooms)) : current.bedrooms,
-      bathrooms: patch.bathrooms !== undefined ? Math.max(0, Number(patch.bathrooms)) : current.bathrooms,
-      furnishing: patch.furnishing || current.furnishing,
+      title: nextTitle,
+      neighbourhood: nextNeighbourhood,
+      priceNaira: nextPrice,
+      description: nextDescription,
+      availability: nextAvailability,
+      bedrooms: nextBedrooms,
+      bathrooms: nextBathrooms,
+      furnishing: nextFurnishing,
       images: nextImages,
     };
 
@@ -3424,6 +3605,16 @@ async function startServer() {
         return;
       }
 
+      const allowedCategories: PropertyCategory[] = ['apartments', 'shortlets', 'offices', 'shops'];
+      const allowedDurations: ServerPropertyListing['duration'][] = ['per annum', 'per night', 'per month'];
+      const requestedCategory = body.propertyCategory ?? body.category;
+      const safeCategory: PropertyCategory = allowedCategories.includes(requestedCategory)
+        ? requestedCategory
+        : 'apartments';
+      const safeDuration: ServerPropertyListing['duration'] = allowedDurations.includes(body.duration)
+        ? body.duration
+        : 'per annum';
+
       responseEntry = {
         id: `presp-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
         requestId: reqRecord.id,
@@ -3432,12 +3623,12 @@ async function startServer() {
         partnerRole: partner.partnerRole || 'Landlord',
         submissionMode: 'new-property',
         propertyTitle,
-        propertyCategory: body.propertyCategory || 'apartments',
+        propertyCategory: safeCategory,
         state,
         city,
         neighbourhood,
-        priceNaira,
-        duration: body.duration || 'per annum',
+        priceNaira: priceCheck.value ?? priceNaira,
+        duration: safeDuration,
         description,
         notesToAdmin: String(body.notesToAdmin || '').trim() || undefined,
         images,
@@ -3471,6 +3662,21 @@ async function startServer() {
   app.post('/api/advocacy/complaints', requireAuth, (req, res) => {
     const authUser = (req as Request & { authUser: ServerUserRecord }).authUser;
     const body = req.body || {};
+    const allowedComplaintCategories = new Set([
+      'Unresolved Maintenance',
+      'Electricity Problems',
+      'Water Supply Problems',
+      'Security Concerns',
+      'Landlord / Caretaker Dispute',
+      'Agent / Property Manager Issue',
+      'Unfair Treatment',
+      'Property Condition Issues',
+      'Unfulfilled Rental Agreement',
+      'Other Tenancy Issue',
+    ]);
+    const category = allowedComplaintCategories.has(String(body.category || ''))
+      ? String(body.category)
+      : 'Unresolved Maintenance';
     const propCheck = validateTextRule('propertyReference', String(body.propertyReference || ''));
     if (!propCheck.valid) {
       res.status(400).json({ error: propCheck.error });
@@ -3485,8 +3691,32 @@ async function startServer() {
       res.status(400).json({ error: 'Select the date the issue occurred.' });
       return;
     }
+    const sanitizeEvidenceUrl = (raw: unknown): string | undefined => {
+      if (typeof raw !== 'string') return undefined;
+      const val = raw.trim();
+      if (!val || val.length > MAX_MEDIA_STRING_LENGTH || val.includes('..')) return undefined;
+      if (/^\/api\/advocacy\/evidence\/[a-z0-9_.-]+$/i.test(val)) return val;
+      return sanitizeImageUrl(val) || sanitizeVideoUrl(val);
+    };
     const attachments = Array.isArray(body.attachments)
-      ? body.attachments.slice(0, VALIDATION_CONFIG.media.advocacyEvidence.maxCount)
+      ? body.attachments
+          .slice(0, VALIDATION_CONFIG.media.advocacyEvidence.maxCount)
+          .filter((item: unknown): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((item: Record<string, unknown>) => {
+            const safeKind =
+              item.kind === 'video' || item.kind === 'document' ? item.kind : 'image';
+            return {
+              name: String(item.name || 'Evidence file').trim().slice(0, 140),
+              kind: safeKind,
+              previewUrl: sanitizeEvidenceUrl(item.previewUrl),
+              thumbnailUrl: sanitizeImageUrl(item.thumbnailUrl),
+              mimeType: typeof item.mimeType === 'string' ? item.mimeType.slice(0, 80) : undefined,
+              sizeBytes:
+                typeof item.sizeBytes === 'number' && Number.isFinite(item.sizeBytes)
+                  ? Math.max(0, Math.round(item.sizeBytes))
+                  : undefined,
+            };
+          })
       : [];
 
     res.status(201).json({
@@ -3495,10 +3725,10 @@ async function startServer() {
         id: `comp-${Date.now()}`,
         referenceId: `SYN-ADV-${Math.floor(1000 + Math.random() * 9000)}`,
         userId: authUser.id,
-        category: String(body.category || 'Unresolved Maintenance'),
+        category,
         propertyReference: propCheck.cleanedText,
         description: descCheck.cleanedText,
-        dateOccurred: String(body.dateOccurred),
+        dateOccurred: String(body.dateOccurred).slice(0, 32),
         attachments,
       },
     });

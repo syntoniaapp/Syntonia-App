@@ -204,21 +204,47 @@ function computeProfileInitials(fullName?: string | null, username?: string | nu
   return handle ? handle.slice(0, 2).toUpperCase() : 'SY';
 }
 
+export function isMissingPublicProfilesViewError(
+  error: { code?: string | null; message?: string | null } | null | undefined
+): boolean {
+  if (!error) return false;
+  if (error.code === 'PGRST205' || error.code === '42P01') return true;
+  const msg = (error.message || '').toLowerCase();
+  return (
+    msg.includes('public_profiles') &&
+    (msg.includes('schema cache') ||
+      msg.includes('does not exist') ||
+      msg.includes('could not find'))
+  );
+}
+
 function deriveCommunityCategoryLabel(row: {
   is_official?: boolean | null;
-  account_type?: string | null;
+  is_verified_partner?: boolean | null;
   state?: string | null;
 }): string {
   if (row.is_official) return 'Official Platform';
-  if (row.account_type === 'partner') return 'Verified Partner';
-  if (row.account_type === 'admin') return 'Syntonía Team';
+  if (row.is_verified_partner) return 'Verified Partner';
   return row.state?.trim() ? `${row.state.trim()} Member` : 'Community Member';
 }
 
+interface CommunityProfileRow {
+  id: string;
+  username: string | null;
+  full_name: string | null;
+  initials: string | null;
+  avatar_url: string | null;
+  bio: string | null;
+  state: string | null;
+  is_official: boolean | null;
+  is_verified_partner?: boolean | null;
+  pulse_score: number | null;
+}
+
 /**
- * Fetches eligible public.profiles rows from Supabase for Community discovery & onboarding.
- * Excludes the current user, profiles without usernames, inactive/suspended/banned users,
- * unverified (<18) profiles, and profiles that have not completed onboarding.
+ * Fetches eligible public.public_profiles rows from Supabase for Community discovery & onboarding.
+ * Falls back cleanly to active/verified public.profiles rows only when migration 0009
+ * (public_profiles view) has not yet been applied in the target Supabase project.
  */
 export async function fetchEligibleCommunityAccounts(
   currentUserId: string
@@ -227,44 +253,80 @@ export async function fetchEligibleCommunityAccounts(
     return { accounts: [] };
   }
 
-  const { data, error } = await supabase
-    .from('profiles')
+  let rows: CommunityProfileRow[] | null = null;
+  let queryError: {
+    code?: string | null;
+    message?: string | null;
+    details?: string | null;
+    hint?: string | null;
+  } | null = null;
+
+  const viewRes = await supabase
+    .from('public_profiles')
     .select(
-      'id, username, full_name, initials, avatar_url, bio, state, account_type, account_status, is_official, age_verified, onboarding_completed, pulse_score'
+      'id, username, full_name, initials, avatar_url, bio, state, is_official, is_verified_partner, pulse_score'
     )
     .neq('id', currentUserId)
-    .not('username', 'is', null)
-    .neq('username', '')
-    .eq('account_status', 'active')
-    .eq('age_verified', true)
-    .eq('onboarding_completed', true)
     .order('is_official', { ascending: false })
     .order('pulse_score', { ascending: false })
     .limit(24);
 
-  if (error) {
+  if (viewRes.error && isMissingPublicProfilesViewError(viewRes.error)) {
+    const legacyRes = await supabase
+      .from('profiles')
+      .select(
+        'id, username, full_name, initials, avatar_url, bio, state, account_type, is_official, pulse_score'
+      )
+      .neq('id', currentUserId)
+      .not('username', 'is', null)
+      .neq('username', '')
+      .eq('account_status', 'active')
+      .eq('age_verified', true)
+      .eq('onboarding_completed', true)
+      .order('is_official', { ascending: false })
+      .order('pulse_score', { ascending: false })
+      .limit(24);
+
+    queryError = legacyRes.error;
+    rows = Array.isArray(legacyRes.data)
+      ? legacyRes.data.map((r) => ({
+          id: r.id,
+          username: r.username,
+          full_name: r.full_name,
+          initials: r.initials,
+          avatar_url: r.avatar_url,
+          bio: r.bio,
+          state: r.state,
+          is_official: r.is_official,
+          is_verified_partner: r.account_type === 'partner',
+          pulse_score: r.pulse_score,
+        }))
+      : null;
+  } else {
+    rows = (viewRes.data as CommunityProfileRow[] | null) ?? null;
+    queryError = viewRes.error;
+  }
+
+  if (queryError) {
     console.error('[Syntonía Community] Failed to fetch eligible profiles:', {
-      code: error.code ?? null,
-      message: error.message,
-      details: error.details ?? null,
-      hint: error.hint ?? null,
+      code: queryError.code ?? null,
+      message: queryError.message ?? 'Unknown query error',
+      details: queryError.details ?? null,
+      hint: queryError.hint ?? null,
     });
     return {
       accounts: [],
-      error: error.message || 'Unable to load suggested community accounts.',
+      error: queryError.message || 'Unable to load suggested community accounts.',
     };
   }
 
-  const accounts: SuggestedAccount[] = (data || [])
+  const accounts: SuggestedAccount[] = (rows || [])
     .filter(
       (row) =>
         Boolean(row.id) &&
         row.id !== currentUserId &&
         typeof row.username === 'string' &&
-        row.username.trim().length > 0 &&
-        row.account_status === 'active' &&
-        row.age_verified === true &&
-        row.onboarding_completed === true
+        row.username.trim().length > 0
     )
     .map((row) => {
       const cleanUsername = row.username!.trim().replace(/^@+/, '');

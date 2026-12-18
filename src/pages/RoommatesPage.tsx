@@ -50,6 +50,7 @@ export const RoommatesPage: React.FC = () => {
   const [showCreateModal, setShowCreateModal] = useState(false);
 
   const [createError, setCreateError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<{
     age?: string;
@@ -111,14 +112,21 @@ export const RoommatesPage: React.FC = () => {
     });
   }, [genderFilter, hasPlaceFilter, locationQuery, maxBudget, reportedIds, roommates, statusFilter]);
 
-  const handleOpenChat = (rm: RoommateProfile) => {
-    startOrOpenThread({
-      name: rm.name,
-      handle: rm.handle,
-      initials: rm.initials,
-      contextLabel: `Roommate Match · ${rm.preferredLocation}`,
-    });
-    navigate('/messages');
+  const handleOpenChat = async (rm: RoommateProfile) => {
+    setActionError(null);
+    try {
+      await startOrOpenThread({
+        targetUserId: rm.userId,
+        roommateProfileId: rm.id,
+        name: rm.name,
+        handle: rm.handle,
+        initials: rm.initials,
+        contextLabel: `Roommate Match · ${rm.preferredLocation}`,
+      });
+      navigate('/messages');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to start chat right now.');
+    }
   };
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
@@ -178,25 +186,7 @@ export const RoommatesPage: React.FC = () => {
 
     setSubmitting(true);
     try {
-      const res = await fetch('/api/roommates', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({
-          age: ageNum,
-          budgetMinNaira: minNum,
-          budgetMaxNaira: maxNum,
-          sharingCount: Number(formState.sharingCount),
-          bio: bioCheck.cleanedText || formState.bio.trim(),
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setCreateError(data?.error || 'Could not publish roommate profile. Check your entries.');
-        return;
-      }
-
-      addRoommateProfile({
+      await addRoommateProfile({
         name: user.fullName,
         handle: `@${user.username}`,
         age: ageNum,
@@ -222,8 +212,12 @@ export const RoommatesPage: React.FC = () => {
           expCheck.cleanedText || 'Clean shared spaces and transparent bill splitting.',
       });
       setShowCreateModal(false);
-    } catch {
-      setCreateError('Network error while publishing roommate profile. Please try again.');
+    } catch (err) {
+      setCreateError(
+        err instanceof Error
+          ? err.message
+          : 'Could not publish roommate profile. Check your entries.'
+      );
     } finally {
       setSubmitting(false);
     }
@@ -384,7 +378,20 @@ export const RoommatesPage: React.FC = () => {
         </div>
       </section>
 
+      <FormFeedbackBanner type="error" message={actionError} />
+
       {/* Roommate Profile Cards */}
+      {filteredRoommates.length === 0 ? (
+        <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center space-y-2">
+          <Users className="w-8 h-8 text-slate-300 mx-auto" />
+          <p className="font-display font-semibold text-base text-slate-900">
+            No roommate profiles match your filters
+          </p>
+          <p className="text-xs text-slate-500">
+            Adjust your budget, location, or preferences, or publish your own roommate profile.
+          </p>
+        </div>
+      ) : (
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
         {filteredRoommates.map((rm, idx) => (
           <motion.article
@@ -458,7 +465,7 @@ export const RoommatesPage: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => handleOpenChat(rm)}
+                  onClick={() => void handleOpenChat(rm)}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full border border-slate-200 text-xs font-semibold text-slate-700 hover:border-[#0509F9] active:scale-95 transition-all cursor-pointer"
                 >
                   <MessageSquare className="w-3.5 h-3.5" />
@@ -470,7 +477,16 @@ export const RoommatesPage: React.FC = () => {
                 type="button"
                 whileTap={{ scale: 0.94 }}
                 transition={SPRING_TACTILE}
-                onClick={() => toggleRoommateInterest(rm.id)}
+                onClick={async () => {
+                  setActionError(null);
+                  try {
+                    await toggleRoommateInterest(rm.id);
+                  } catch (err) {
+                    setActionError(
+                      err instanceof Error ? err.message : 'Unable to update roommate interest.'
+                    );
+                  }
+                }}
                 className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold transition-colors cursor-pointer ${
                   rm.interestSent
                     ? 'bg-emerald-50 border border-emerald-200 text-emerald-800'
@@ -509,6 +525,7 @@ export const RoommatesPage: React.FC = () => {
           </motion.article>
         ))}
       </div>
+      )}
 
       {/* Roommate Detail Modal */}
       <AnimatedModal
@@ -574,7 +591,7 @@ export const RoommatesPage: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
-                  handleOpenChat(selectedProfile);
+                  void handleOpenChat(selectedProfile);
                   setSelectedProfile(null);
                 }}
                 className="px-4 py-2 rounded-full bg-[#0509F9] text-white text-xs font-semibold active:scale-95 transition-transform cursor-pointer"
