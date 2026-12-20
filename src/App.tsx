@@ -4,8 +4,10 @@ import { Lock } from 'lucide-react';
 import { MotionConfig } from 'motion/react';
 import { SyntoniaProvider, useSyntonia } from './context/SyntoniaContext';
 import { MediaViewerProvider } from './context/MediaViewerContext';
+import { ProfilePictureViewerProvider } from './context/ProfilePictureViewerContext';
 import { NavigationHistoryProvider } from './context/NavigationHistoryContext';
 import { MediaLightbox } from './components/common/MediaLightbox';
+import { ProfilePictureViewer } from './components/common/ProfilePictureViewer';
 import { SplashScreen } from './components/auth/SplashScreen';
 import { AppShell } from './layouts/AppShell';
 import { AdminPage } from './pages/AdminPage';
@@ -243,12 +245,15 @@ export default function App() {
     <MotionConfig reducedMotion="user">
       <SyntoniaProvider>
         <MediaViewerProvider>
-          <BrowserRouter>
-            <NavigationHistoryProvider>
-              <AppRoutesWithSplash />
-            </NavigationHistoryProvider>
-          </BrowserRouter>
-          <MediaLightbox />
+          <ProfilePictureViewerProvider>
+            <BrowserRouter>
+              <NavigationHistoryProvider>
+                <AppRoutesWithSplash />
+              </NavigationHistoryProvider>
+            </BrowserRouter>
+            <MediaLightbox />
+            <ProfilePictureViewer />
+          </ProfilePictureViewerProvider>
         </MediaViewerProvider>
       </SyntoniaProvider>
     </MotionConfig>

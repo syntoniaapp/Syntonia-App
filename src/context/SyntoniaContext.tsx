@@ -81,7 +81,9 @@ import {
   updatePartnerSupabaseListing,
 } from '../services/propertyService';
 import {
+  blockSupabaseUser,
   createSupabaseComplaint,
+  fetchSupabaseBlockStatus,
   fetchSupabaseComplaints,
   fetchSupabaseConversations,
   fetchSupabaseNotifications,
@@ -91,8 +93,14 @@ import {
   markSupabaseThreadRead,
   sendSupabaseMessage,
   startOrOpenSupabaseConversation,
+  submitSupabaseMessageReport,
+  submitSupabaseUserReport,
   toggleSupabaseRoommateInterest,
+  unblockSupabaseUser,
   upsertSupabaseRoommateProfile,
+  type BlockRelationshipStatus,
+  type SafetyReportReason,
+  type SafetyReportResult,
 } from '../services/memberOperationsService';
 import {
   fetchMyPartnerApplicationStatus,
@@ -289,6 +297,20 @@ interface SyntoniaContextValue {
     contextLabel: string;
   }) => Promise<string>;
 
+  blockUser: (targetUserId: string) => Promise<{ ok: boolean; error?: string }>;
+  unblockUser: (targetUserId: string) => Promise<{ ok: boolean; error?: string }>;
+  getBlockStatus: (targetUserId: string) => Promise<BlockRelationshipStatus>;
+  reportUser: (
+    targetUserId: string,
+    reason: SafetyReportReason,
+    details?: string
+  ) => Promise<SafetyReportResult>;
+  reportMessage: (
+    messageId: string,
+    reason: SafetyReportReason,
+    details?: string
+  ) => Promise<SafetyReportResult>;
+
   notifications: AppNotification[];
   unreadNotificationsCount: number;
   unreadMessagesCount: number;
@@ -367,9 +389,7 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [conversations, setConversations] = useState<ConversationThread[]>(() =>
     supabaseActive ? [] : DEMO_CONVERSATIONS
   );
-  const [activeThreadId, setActiveThreadIdState] = useState<string | null>(() =>
-    supabaseActive ? null : DEMO_CONVERSATIONS[0]?.id || null
-  );
+  const [activeThreadId, setActiveThreadIdState] = useState<string | null>(null);
   const [notifications, setNotifications] = useState<AppNotification[]>(() =>
     supabaseActive ? [] : DEMO_NOTIFICATIONS
   );
@@ -452,9 +472,7 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setComplaints(nextComplaints);
     setConversations(nextConversations);
     setActiveThreadIdState((prev) =>
-      prev && nextConversations.some((c) => c.id === prev)
-        ? prev
-        : nextConversations[0]?.id || null
+      prev && nextConversations.some((c) => c.id === prev) ? prev : null
     );
   }, []);
 
@@ -1161,7 +1179,7 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setRoommates(useSupabase ? [] : DEMO_ROOMMATES);
     setComplaints(useSupabase ? [] : DEMO_COMPLAINTS);
     setConversations(useSupabase ? [] : DEMO_CONVERSATIONS);
-    setActiveThreadIdState(useSupabase ? null : DEMO_CONVERSATIONS[0]?.id || null);
+    setActiveThreadIdState(null);
     setNotifications([]);
   };
 
@@ -1185,11 +1203,29 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (res.error) {
         throw new Error(res.error);
       }
+      const isClearingAvatar = typeof patch.avatarUrl === 'string' && !patch.avatarUrl.trim();
       const hydrated = await fetchCurrentSupabaseUser();
       if (hydrated.user) {
         applyServerUser(hydrated.user);
       } else {
-        setUser((prev) => ({ ...prev, ...patch }));
+        setUser((prev) => ({
+          ...prev,
+          ...patch,
+          ...(isClearingAvatar ? { avatarUrl: undefined } : {}),
+        }));
+      }
+      if (isClearingAvatar) {
+        const cleanUsername = user.username.trim().replace(/^@+/, '').toLowerCase();
+        setPosts((prev) =>
+          prev.map((p) => {
+            const pHandle = p.authorHandle.trim().replace(/^@+/, '').toLowerCase();
+            const isOwn =
+              p.authorId === uid ||
+              p.authorId === 'current-user' ||
+              Boolean(cleanUsername && pHandle === cleanUsername);
+            return isOwn ? { ...p, authorAvatarUrl: undefined } : p;
+          })
+        );
       }
       return;
     }
@@ -1204,10 +1240,28 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (!res.ok) {
       throw new Error(data?.error || 'Unable to update profile settings.');
     }
+    const isClearingAvatar = typeof patch.avatarUrl === 'string' && !patch.avatarUrl.trim();
     if (data?.user) {
       applyServerUser(data.user);
     } else {
-      setUser((prev) => ({ ...prev, ...patch }));
+      setUser((prev) => ({
+        ...prev,
+        ...patch,
+        ...(isClearingAvatar ? { avatarUrl: undefined } : {}),
+      }));
+    }
+    if (isClearingAvatar) {
+      const cleanUsername = user.username.trim().replace(/^@+/, '').toLowerCase();
+      setPosts((prev) =>
+        prev.map((p) => {
+          const pHandle = p.authorHandle.trim().replace(/^@+/, '').toLowerCase();
+          const isOwn =
+            (user.id && p.authorId === user.id) ||
+            p.authorId === 'current-user' ||
+            Boolean(cleanUsername && pHandle === cleanUsername);
+          return isOwn ? { ...p, authorAvatarUrl: undefined } : p;
+        })
+      );
     }
   };
 
@@ -1891,6 +1945,7 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         authorName: user.fullName,
         authorHandle: `@${user.username}`,
         authorInitials: initials || 'AC',
+        authorAvatarUrl: user.avatarUrl || undefined,
         authorRole: `Member · ${user.state}`,
         authorState: user.state,
         authorPulse: user.pulseScore,
@@ -2883,6 +2938,102 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return newId;
   };
 
+  const blockUser = useCallback(
+    async (targetUserId: string): Promise<{ ok: boolean; error?: string }> => {
+      if (!isSupabaseAuthConfigured() || !supabase) {
+        return { ok: false, error: 'Please sign in to block a user.' };
+      }
+      const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (sessionError || !uid) {
+        return { ok: false, error: sessionError?.message || 'Please sign in to block a user.' };
+      }
+      return blockSupabaseUser(uid, targetUserId);
+    },
+    []
+  );
+
+  const unblockUser = useCallback(
+    async (targetUserId: string): Promise<{ ok: boolean; error?: string }> => {
+      if (!isSupabaseAuthConfigured() || !supabase) {
+        return { ok: false, error: 'Please sign in to unblock a user.' };
+      }
+      const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (sessionError || !uid) {
+        return { ok: false, error: sessionError?.message || 'Please sign in to unblock a user.' };
+      }
+      return unblockSupabaseUser(uid, targetUserId);
+    },
+    []
+  );
+
+  const getBlockStatus = useCallback(
+    async (targetUserId: string): Promise<BlockRelationshipStatus> => {
+      if (!isSupabaseAuthConfigured() || !supabase) {
+        return {
+          isBlocked: false,
+          blockedByMe: false,
+          blockedMe: false,
+          error: 'Please sign in to check block status.',
+        };
+      }
+      const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (sessionError || !uid) {
+        return {
+          isBlocked: false,
+          blockedByMe: false,
+          blockedMe: false,
+          error: sessionError?.message || 'Please sign in to check block status.',
+        };
+      }
+      return fetchSupabaseBlockStatus(uid, targetUserId);
+    },
+    []
+  );
+
+  const reportUser = useCallback(
+    async (
+      targetUserId: string,
+      reason: SafetyReportReason,
+      details = ''
+    ): Promise<SafetyReportResult> => {
+      if (!isSupabaseAuthConfigured() || !supabase) {
+        return { ok: false, error: 'Please sign in to report a user.' };
+      }
+      const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (sessionError || !uid) {
+        return { ok: false, error: sessionError?.message || 'Please sign in to report a user.' };
+      }
+      return submitSupabaseUserReport(targetUserId, reason, details);
+    },
+    []
+  );
+
+  const reportMessage = useCallback(
+    async (
+      messageId: string,
+      reason: SafetyReportReason,
+      details = ''
+    ): Promise<SafetyReportResult> => {
+      if (!isSupabaseAuthConfigured() || !supabase) {
+        return { ok: false, error: 'Please sign in to report a message.' };
+      }
+      const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+      const uid = sessionData.session?.user?.id;
+      if (sessionError || !uid) {
+        return {
+          ok: false,
+          error: sessionError?.message || 'Please sign in to report a message.',
+        };
+      }
+      return submitSupabaseMessageReport(messageId, reason, details);
+    },
+    []
+  );
+
   const markAllNotificationsRead = async (): Promise<void> => {
     setNotifications((prev) => prev.map((n) => ({ ...n, isRead: true })));
     if (isSupabaseAuthConfigured() && supabase) {
@@ -3003,6 +3154,11 @@ export const SyntoniaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setActiveThreadId,
         sendMessage,
         startOrOpenThread,
+        blockUser,
+        unblockUser,
+        getBlockStatus,
+        reportUser,
+        reportMessage,
         notifications,
         unreadNotificationsCount,
         unreadMessagesCount,

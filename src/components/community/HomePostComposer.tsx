@@ -13,6 +13,10 @@ import {
   X,
 } from 'lucide-react';
 import { useSyntonia } from '../../context/SyntoniaContext';
+import {
+  normalizeProfilePictureUrl,
+  useProfilePictureViewer,
+} from '../../context/ProfilePictureViewerContext';
 import { SocialPost } from '../../types/syntonia';
 import { VALIDATION_CONFIG } from '../../config/validationConfig';
 import { validateTextRule } from '../../utils/validation';
@@ -91,7 +95,9 @@ export const HomePostComposer: React.FC = () => {
     publishScheduledNow,
     cancelScheduledPost,
   } = useSyntonia();
+  const { openProfilePictureViewer } = useProfilePictureViewer();
 
+  const [avatarFailedUrl, setAvatarFailedUrl] = useState<string | null>(null);
   const [content, setContent] = useState('');
   const [imagePreviews, setImagePreviews] = useState<string[]>([]);
   const [imageNames, setImageNames] = useState<string[]>([]);
@@ -116,16 +122,16 @@ export const HomePostComposer: React.FC = () => {
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
 
-  const userInitials = useMemo(
-    () =>
-      user.fullName
-        .split(' ')
-        .map((p) => p[0])
-        .join('')
-        .slice(0, 2)
-        .toUpperCase(),
-    [user.fullName]
-  );
+  const userInitials = useMemo(() => {
+    const parts = user.fullName.trim().split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) {
+      return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+    }
+    return (parts[0] || 'SY').slice(0, 2).toUpperCase();
+  }, [user.fullName]);
+
+  const ownAvatarUrl = normalizeProfilePictureUrl(user.avatarUrl);
+  const showOwnAvatarImage = Boolean(ownAvatarUrl && avatarFailedUrl !== ownAvatarUrl);
 
   const insertAtCursor = (snippet: string) => {
     const textarea = textareaRef.current;
@@ -345,9 +351,33 @@ export const HomePostComposer: React.FC = () => {
         className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-3.5 shadow-xs"
       >
         <div className="flex items-start gap-3">
-          <div className="w-10 h-10 rounded-full bg-[#0B1238] text-white flex items-center justify-center text-xs font-bold shrink-0">
-            {userInitials}
-          </div>
+          <button
+            type="button"
+            onClick={() =>
+              openProfilePictureViewer({
+                imageUrl: showOwnAvatarImage ? ownAvatarUrl : undefined,
+                alt: user.fullName,
+                ownerUserId: user.id,
+                ownerUsername: user.username,
+                isOwn: true,
+                onAvatarUpdated: () => setAvatarFailedUrl(null),
+                onAvatarRemoved: () => setAvatarFailedUrl(null),
+              })
+            }
+            aria-label={showOwnAvatarImage ? 'View profile picture' : 'Add profile picture'}
+            className="w-10 h-10 rounded-full overflow-hidden bg-[#0B1238] text-white flex items-center justify-center text-xs font-bold shrink-0 cursor-pointer hover:opacity-90 transition-opacity"
+          >
+            {showOwnAvatarImage && ownAvatarUrl ? (
+              <img
+                src={ownAvatarUrl}
+                alt={user.fullName}
+                onError={() => setAvatarFailedUrl(ownAvatarUrl)}
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              userInitials
+            )}
+          </button>
 
           <div className="flex-1 min-w-0 space-y-3">
             <textarea

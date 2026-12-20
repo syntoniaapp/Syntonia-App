@@ -115,7 +115,7 @@ export const RoommatesPage: React.FC = () => {
   const handleOpenChat = async (rm: RoommateProfile) => {
     setActionError(null);
     try {
-      await startOrOpenThread({
+      const conversationId = await startOrOpenThread({
         targetUserId: rm.userId,
         roommateProfileId: rm.id,
         name: rm.name,
@@ -123,7 +123,9 @@ export const RoommatesPage: React.FC = () => {
         initials: rm.initials,
         contextLabel: `Roommate Match · ${rm.preferredLocation}`,
       });
-      navigate('/messages');
+      navigate(`/messages?thread=${encodeURIComponent(conversationId)}`, {
+        state: { openConversationId: conversationId },
+      });
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Unable to start chat right now.');
     }

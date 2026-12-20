@@ -23,6 +23,7 @@ import { GlobalBackButton } from '../components/common/GlobalBackButton';
 import { PageTransition, SPRING_TACTILE } from '../components/common/MotionPrimitives';
 import { NotificationDrawer } from '../components/notifications/NotificationDrawer';
 import { useSyntonia } from '../context/SyntoniaContext';
+import { useProfilePictureViewer } from '../context/ProfilePictureViewerContext';
 import { useNavigationHistory } from '../context/NavigationHistoryContext';
 import { isSharedDemoAccount } from '../services/authService';
 
@@ -38,6 +39,8 @@ export const AppShell: React.FC = () => {
   } = useSyntonia();
   const [headerQuery, setHeaderQuery] = useState('');
   const [notifDrawerOpen, setNotifDrawerOpen] = useState(false);
+  const [avatarFailedUrl, setAvatarFailedUrl] = useState<string | null>(null);
+  const { openProfilePictureViewer } = useProfilePictureViewer();
   const navigate = useNavigate();
   const location = useLocation();
   const { lastNavigationType } = useNavigationHistory();
@@ -47,6 +50,24 @@ export const AppShell: React.FC = () => {
   const isHome = location.pathname === '/';
   const isPropertyDetail = /^\/properties\/[^/]+$/.test(location.pathname);
   const showShellBackButton = !isHome && !isPropertyDetail;
+  const hasOwnAvatarImage = Boolean(
+    isDemoAuthenticated && user.avatarUrl && avatarFailedUrl !== user.avatarUrl
+  );
+
+  const handleOpenOwnAvatar = (e: React.SyntheticEvent) => {
+    if (!isDemoAuthenticated) return;
+    e.preventDefault();
+    e.stopPropagation();
+    openProfilePictureViewer({
+      imageUrl: hasOwnAvatarImage ? user.avatarUrl : undefined,
+      alt: user.fullName,
+      ownerUserId: user.id,
+      ownerUsername: user.username,
+      isOwn: true,
+      onAvatarUpdated: () => setAvatarFailedUrl(null),
+      onAvatarRemoved: () => setAvatarFailedUrl(null),
+    });
+  };
 
   const handleGlobalSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -219,11 +240,23 @@ export const AppShell: React.FC = () => {
               to="/profile"
               className="flex items-center gap-3 p-2.5 rounded-xl hover:bg-slate-50 transition-colors active:scale-[0.98]"
             >
-              <div className="w-9 h-9 rounded-full bg-[#0B1238] text-white flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden">
-                {user.avatarUrl ? (
+              <div
+                role="button"
+                tabIndex={0}
+                aria-label={hasOwnAvatarImage ? 'View profile picture' : 'Add profile picture'}
+                onClick={handleOpenOwnAvatar}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    handleOpenOwnAvatar(e);
+                  }
+                }}
+                className="w-9 h-9 rounded-full bg-[#0B1238] text-white flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden cursor-pointer hover:opacity-90 transition-opacity"
+              >
+                {hasOwnAvatarImage ? (
                   <img
                     src={user.avatarUrl}
                     alt={user.fullName}
+                    onError={() => setAvatarFailedUrl(user.avatarUrl || null)}
                     className="w-full h-full object-cover"
                   />
                 ) : (
@@ -369,12 +402,36 @@ export const AppShell: React.FC = () => {
               aria-label={isDemoAuthenticated ? 'Open Profile' : 'Sign In'}
               className="hidden lg:flex items-center gap-2 pl-1.5 pr-2.5 py-1 rounded-full hover:bg-slate-100 transition-all active:scale-95"
             >
-              <div className="w-8 h-8 rounded-full bg-[#0B1238] text-white flex items-center justify-center text-xs font-bold overflow-hidden">
+              <div
+                role={isDemoAuthenticated ? 'button' : undefined}
+                tabIndex={isDemoAuthenticated ? 0 : undefined}
+                aria-label={
+                  isDemoAuthenticated
+                    ? hasOwnAvatarImage
+                      ? 'View profile picture'
+                      : 'Add profile picture'
+                    : undefined
+                }
+                onClick={isDemoAuthenticated ? handleOpenOwnAvatar : undefined}
+                onKeyDown={
+                  isDemoAuthenticated
+                    ? (e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          handleOpenOwnAvatar(e);
+                        }
+                      }
+                    : undefined
+                }
+                className={`w-8 h-8 rounded-full bg-[#0B1238] text-white flex items-center justify-center text-xs font-bold overflow-hidden ${
+                  isDemoAuthenticated ? 'cursor-pointer hover:opacity-90 transition-opacity' : ''
+                }`}
+              >
                 {isDemoAuthenticated ? (
-                  user.avatarUrl ? (
+                  hasOwnAvatarImage ? (
                     <img
                       src={user.avatarUrl}
                       alt={user.fullName}
+                      onError={() => setAvatarFailedUrl(user.avatarUrl || null)}
                       className="w-full h-full object-cover"
                     />
                   ) : (

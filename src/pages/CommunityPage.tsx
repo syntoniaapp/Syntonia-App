@@ -10,6 +10,10 @@ import {
   Video,
 } from 'lucide-react';
 import { useSyntonia } from '../context/SyntoniaContext';
+import {
+  normalizeProfilePictureUrl,
+  useProfilePictureViewer,
+} from '../context/ProfilePictureViewerContext';
 import { DEMO_TRENDING_TOPICS } from '../data/communityData';
 import { CommunityCategory, CommunityFeedTab } from '../types/syntonia';
 import { SocialPostCard } from '../components/community/SocialPostCard';
@@ -44,6 +48,8 @@ export const CommunityPage: React.FC = () => {
     createPost,
     toggleFollowAccount,
   } = useSyntonia();
+  const { openProfilePictureViewer } = useProfilePictureViewer();
+  const [avatarFailedUrl, setAvatarFailedUrl] = useState<string | null>(null);
 
   const [searchParams, setSearchParams] = useSearchParams();
   const paramTab = searchParams.get('tab') as CommunityFeedTab | null;
@@ -126,12 +132,16 @@ export const CommunityPage: React.FC = () => {
     setSearchParams({}, { replace: true });
   };
 
-  const userInitials = user.fullName
-    .split(' ')
-    .map((p) => p[0])
-    .join('')
-    .slice(0, 2)
-    .toUpperCase();
+  const userInitials = (() => {
+    const parts = user.fullName.trim().split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) {
+      return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+    }
+    return (parts[0] || 'SY').slice(0, 2).toUpperCase();
+  })();
+
+  const ownAvatarUrl = normalizeProfilePictureUrl(user.avatarUrl);
+  const showOwnAvatarImage = Boolean(ownAvatarUrl && avatarFailedUrl !== ownAvatarUrl);
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -179,9 +189,33 @@ export const CommunityPage: React.FC = () => {
           {/* Inline Social Composer */}
           <form onSubmit={handlePublish} className="pt-4 space-y-3">
             <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-full bg-[#0B1238] text-white flex items-center justify-center text-xs font-bold shrink-0">
-                {userInitials}
-              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  openProfilePictureViewer({
+                    imageUrl: showOwnAvatarImage ? ownAvatarUrl : undefined,
+                    alt: user.fullName,
+                    ownerUserId: user.id,
+                    ownerUsername: user.username,
+                    isOwn: true,
+                    onAvatarUpdated: () => setAvatarFailedUrl(null),
+                    onAvatarRemoved: () => setAvatarFailedUrl(null),
+                  })
+                }
+                aria-label={showOwnAvatarImage ? 'View profile picture' : 'Add profile picture'}
+                className="w-10 h-10 rounded-full overflow-hidden bg-[#0B1238] text-white flex items-center justify-center text-xs font-bold shrink-0 cursor-pointer hover:opacity-90 transition-opacity"
+              >
+                {showOwnAvatarImage && ownAvatarUrl ? (
+                  <img
+                    src={ownAvatarUrl}
+                    alt={user.fullName}
+                    onError={() => setAvatarFailedUrl(ownAvatarUrl)}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  userInitials
+                )}
+              </button>
               <textarea
                 rows={3}
                 value={draftText}

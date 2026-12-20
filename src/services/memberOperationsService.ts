@@ -274,19 +274,31 @@ export async function fetchSupabaseConversations(
     }
   }
 
-  const profMap = new Map<string, { fullName: string; username: string; initials: string }>();
+  const profMap = new Map<
+    string,
+    { fullName: string; username: string; initials: string; avatarUrl?: string }
+  >();
   if (otherUserIds.length > 0) {
     const { data: profData } = await supabase
       .from('public_profiles')
-      .select('id, full_name, username, initials')
+      .select('id, full_name, username, initials, avatar_url')
       .in('id', Array.from(new Set(otherUserIds)));
     for (const p of profData || []) {
       const clean = String(p.username || '').trim().replace(/^@+/, '');
       const fullName = String(p.full_name || '').trim() || (clean ? `@${clean}` : 'Syntonía Member');
+      const rawAvatar = typeof p.avatar_url === 'string' ? p.avatar_url.trim() : '';
+      const avatarUrl =
+        rawAvatar &&
+        (rawAvatar.startsWith('https://') ||
+          rawAvatar.startsWith('http://') ||
+          rawAvatar.startsWith('/'))
+          ? rawAvatar
+          : undefined;
       profMap.set(String(p.id), {
         fullName,
         username: clean ? `@${clean}` : '@member',
         initials: String(p.initials || '').trim() || computeInitials(fullName),
+        avatarUrl,
       });
     }
   }
@@ -314,6 +326,7 @@ export async function fetchSupabaseConversations(
       participantName: prof?.fullName || String(c.context_label || 'Syntonía Member'),
       participantHandle: prof?.username || '@syntonia',
       participantInitials: prof?.initials || 'SY',
+      participantAvatarUrl: prof?.avatarUrl,
       contextLabel: String(c.context_label || 'Direct Message'),
       unreadCount: unreadByConv.get(cid) ?? 0,
       lastTimestamp: formatRelativeTime(String(c.last_message_at || '')),
@@ -609,3 +622,205 @@ export async function markAllSupabaseNotificationsRead(
   }
   await query;
 }
+
+// ---------------- SAFETY (USER BLOCKING & REPORTING) ----------------
+
+export type SafetyReportReason =
+  | 'Spam or Scam'
+  | 'Misleading Listing / Fake Property'
+  | 'Intermediary Agent Violation'
+  | 'Harassment or Abuse'
+  | 'Inappropriate Content'
+  | 'Safety Concern'
+  | 'Other';
+
+export interface BlockRelationshipStatus {
+  isBlocked: boolean;
+  blockedByMe: boolean;
+  blockedMe: boolean;
+  error?: string;
+}
+
+export interface SafetyReportResult {
+  ok: boolean;
+  reportId?: string;
+  error?: string;
+}
+
+export async function blockSupabaseUser(
+  blockerId: string,
+  blockedUserId: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (
+    !isSupabaseConfigured() ||
+    !supabase ||
+    !isValidUuid(blockerId) ||
+    !isValidUuid(blockedUserId)
+  ) {
+    return { ok: false, error: 'Authenticated Supabase session required to block a user.' };
+  }
+
+  if (blockerId === blockedUserId) {
+    return { ok: false, error: 'You cannot block your own account.' };
+  }
+
+  const { error } = await supabase.from('user_blocks').insert({
+    blocker_id: blockerId,
+    blocked_user_id: blockedUserId,
+  });
+
+  if (error && error.code !== '23505') {
+    return { ok: false, error: error.message || 'Unable to block this user right now.' };
+  }
+
+  return { ok: true };
+}
+
+export async function unblockSupabaseUser(
+  blockerId: string,
+  blockedUserId: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (
+    !isSupabaseConfigured() ||
+    !supabase ||
+    !isValidUuid(blockerId) ||
+    !isValidUuid(blockedUserId)
+  ) {
+    return { ok: false, error: 'Authenticated Supabase session required to unblock a user.' };
+  }
+
+  if (blockerId === blockedUserId) {
+    return { ok: false, error: 'Invalid user selected to unblock.' };
+  }
+
+  const { error } = await supabase
+    .from('user_blocks')
+    .delete()
+    .eq('blocker_id', blockerId)
+    .eq('blocked_user_id', blockedUserId);
+
+  if (error) {
+    return { ok: false, error: error.message || 'Unable to unblock this user right now.' };
+  }
+
+  return { ok: true };
+}
+
+export async function fetchSupabaseBlockStatus(
+  currentUserId: string,
+  targetUserId: string
+): Promise<BlockRelationshipStatus> {
+  if (
+    !isSupabaseConfigured() ||
+    !supabase ||
+    !isValidUuid(currentUserId) ||
+    !isValidUuid(targetUserId)
+  ) {
+    return {
+      isBlocked: false,
+      blockedByMe: false,
+      blockedMe: false,
+      error: 'Valid authenticated and target user IDs are required to check block status.',
+    };
+  }
+
+  if (currentUserId === targetUserId) {
+    return { isBlocked: false, blockedByMe: false, blockedMe: false };
+  }
+
+  const { data, error } = await supabase.rpc('get_user_block_status', {
+    p_target_user_id: targetUserId,
+  });
+
+  if (error) {
+    return {
+      isBlocked: false,
+      blockedByMe: false,
+      blockedMe: false,
+      error: error.message || 'Unable to verify block status right now.',
+    };
+  }
+
+  const result = Array.isArray(data) ? data[0] : data;
+  if (!result || typeof result !== 'object') {
+    return {
+      isBlocked: false,
+      blockedByMe: false,
+      blockedMe: false,
+      error: 'Unable to verify block status right now.',
+    };
+  }
+
+  const row = result as { blocked_by_me?: unknown; blocked_me?: unknown };
+  const blockedByMe = Boolean(row.blocked_by_me);
+  const blockedMe = Boolean(row.blocked_me);
+
+  return {
+    isBlocked: blockedByMe || blockedMe,
+    blockedByMe,
+    blockedMe,
+  };
+}
+
+async function submitSupabaseSafetyReport(
+  targetType: 'user' | 'message',
+  targetId: string,
+  reason: SafetyReportReason,
+  details = ''
+): Promise<SafetyReportResult> {
+  if (!isSupabaseConfigured() || !supabase) {
+    return { ok: false, error: 'Authenticated Supabase session required to submit a report.' };
+  }
+
+  if (!isValidUuid(targetId)) {
+    return { ok: false, error: 'A valid target ID is required to submit a report.' };
+  }
+
+  const cleanedReason = reason.trim();
+  if (!cleanedReason) {
+    return { ok: false, error: 'Please select a reason for this report.' };
+  }
+
+  const { data, error } = await supabase.rpc('submit_safety_report', {
+    p_target_type: targetType,
+    p_target_id: targetId,
+    p_reason: cleanedReason,
+    p_details: details.trim(),
+  });
+
+  if (error) {
+    return { ok: false, error: error.message || 'Unable to submit report right now.' };
+  }
+
+  let reportId: string | undefined;
+  if (typeof data === 'string' && isValidUuid(data)) {
+    reportId = data;
+  } else if (
+    data &&
+    typeof data === 'object' &&
+    'id' in data &&
+    typeof (data as { id?: unknown }).id === 'string' &&
+    isValidUuid((data as { id: string }).id)
+  ) {
+    reportId = (data as { id: string }).id;
+  }
+
+  return reportId ? { ok: true, reportId } : { ok: true };
+}
+
+export async function submitSupabaseUserReport(
+  targetUserId: string,
+  reason: SafetyReportReason,
+  details = ''
+): Promise<SafetyReportResult> {
+  return submitSupabaseSafetyReport('user', targetUserId, reason, details);
+}
+
+export async function submitSupabaseMessageReport(
+  messageId: string,
+  reason: SafetyReportReason,
+  details = ''
+): Promise<SafetyReportResult> {
+  return submitSupabaseSafetyReport('message', messageId, reason, details);
+}
+

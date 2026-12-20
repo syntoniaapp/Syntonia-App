@@ -13,6 +13,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { useSyntonia } from '../context/SyntoniaContext';
+import { useProfilePictureViewer } from '../context/ProfilePictureViewerContext';
 import { NIGERIAN_STATES } from '../utils/format';
 import { PropertyCard } from '../components/properties/PropertyCard';
 import { SocialPostCard } from '../components/community/SocialPostCard';
@@ -40,6 +41,7 @@ export const ProfilePage: React.FC = () => {
     savedPropertyIds,
     myPropertyRequests,
   } = useSyntonia();
+  const { openProfilePictureViewer } = useProfilePictureViewer();
   const navigate = useNavigate();
 
   const [activeTab, setActiveTab] = useState<ProfileTab>('posts');
@@ -55,6 +57,7 @@ export const ProfilePage: React.FC = () => {
     city?: string;
     bio?: string;
   }>({});
+  const [avatarFailedUrl, setAvatarFailedUrl] = useState<string | null>(null);
 
   useEffect(() => {
     setEditName(user.fullName);
@@ -175,17 +178,40 @@ export const ProfilePage: React.FC = () => {
             <Settings className="w-4 h-4 text-white" />
           </button>
 
-          <div className="w-20 h-20 rounded-full bg-white text-[#0B1238] border-4 border-white/80 mx-auto flex items-center justify-center font-display font-bold text-2xl shadow-md overflow-hidden">
-            {user.avatarUrl ? (
+          <button
+            type="button"
+            onClick={() => {
+              openProfilePictureViewer({
+                imageUrl:
+                  user.avatarUrl && avatarFailedUrl !== user.avatarUrl
+                    ? user.avatarUrl
+                    : undefined,
+                alt: user.fullName,
+                ownerUserId: user.id,
+                ownerUsername: user.username,
+                isOwn: true,
+                onAvatarUpdated: () => setAvatarFailedUrl(null),
+                onAvatarRemoved: () => setAvatarFailedUrl(null),
+              });
+            }}
+            aria-label={
+              user.avatarUrl && avatarFailedUrl !== user.avatarUrl
+                ? 'View profile picture'
+                : 'Add profile picture'
+            }
+            className="w-20 h-20 rounded-full bg-white text-[#0B1238] border-4 border-white/80 mx-auto flex items-center justify-center font-display font-bold text-2xl shadow-md overflow-hidden cursor-pointer hover:opacity-95 transition-opacity"
+          >
+            {user.avatarUrl && avatarFailedUrl !== user.avatarUrl ? (
               <img
                 src={user.avatarUrl}
                 alt={user.fullName}
+                onError={() => setAvatarFailedUrl(user.avatarUrl || null)}
                 className="w-full h-full object-cover"
               />
             ) : (
               initials
             )}
-          </div>
+          </button>
 
           <h1 className="mt-3 font-display font-bold text-xl sm:text-2xl">{user.fullName}</h1>
           <p className="text-xs text-blue-100">@{user.username}</p>

@@ -102,6 +102,7 @@ export interface SocialPost {
   authorName: string;
   authorHandle: string;
   authorInitials: string;
+  authorAvatarUrl?: string;
   authorRole?: string;
   authorState: string;
   authorPulse: number;
@@ -341,6 +342,7 @@ export interface ConversationThread {
   participantName: string;
   participantHandle: string;
   participantInitials: string;
+  participantAvatarUrl?: string;
   contextLabel: string;
   unreadCount: number;
   lastTimestamp: string;
@@ -408,6 +410,7 @@ export interface PublicUserSummary {
   fullName: string;
   username: string;
   initials: string;
+  avatarUrl?: string;
   bio: string;
   state: string;
   city: string;

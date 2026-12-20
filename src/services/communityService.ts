@@ -77,12 +77,23 @@ function computeInitials(fullName?: string | null, username?: string | null): st
   if (cleaned) {
     const parts = cleaned.split(/\s+/).filter(Boolean);
     if (parts.length >= 2) {
-      return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+      return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
     }
     return parts[0].slice(0, 2).toUpperCase();
   }
   const handle = (username || '').trim().replace(/^@+/, '');
   return handle ? handle.slice(0, 2).toUpperCase() : 'SY';
+}
+
+function normalizeAvatarUrl(value: unknown): string | undefined {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  if (
+    raw &&
+    (raw.startsWith('https://') || raw.startsWith('http://') || raw.startsWith('/'))
+  ) {
+    return raw;
+  }
+  return undefined;
 }
 
 function formatRelativeTime(isoDate: string): string {
@@ -301,6 +312,7 @@ function mapDbPostsToSocialPosts(params: {
       authorName: fullName,
       authorHandle,
       authorInitials,
+      authorAvatarUrl: normalizeAvatarUrl(profile?.avatar_url),
       authorRole,
       authorState,
       authorPulse: Math.round(Number(profile?.pulse_score ?? 100)),
@@ -741,7 +753,7 @@ export async function updateSupabaseProfile(
     state?: string;
     city?: string;
     phone?: string;
-    avatarUrl?: string;
+    avatarUrl?: string | null;
     roommateSearchActive?: boolean;
     showLikedPostsPublicly?: boolean;
   }
@@ -758,7 +770,11 @@ export async function updateSupabaseProfile(
   if (typeof patch.bio === 'string') profilePatch.bio = patch.bio.trim();
   if (typeof patch.state === 'string' && patch.state.trim()) profilePatch.state = patch.state.trim();
   if (typeof patch.city === 'string') profilePatch.city = patch.city.trim();
-  if (typeof patch.avatarUrl === 'string') profilePatch.avatar_url = patch.avatarUrl;
+  if (patch.avatarUrl === null) {
+    profilePatch.avatar_url = null;
+  } else if (typeof patch.avatarUrl === 'string') {
+    profilePatch.avatar_url = patch.avatarUrl.trim() || null;
+  }
   if (typeof patch.roommateSearchActive === 'boolean') {
     profilePatch.roommate_search_active = patch.roommateSearchActive;
   }
@@ -1015,6 +1031,7 @@ export async function fetchSupabasePublicProfileByUsername(
       fullName: (row.full_name || '').trim() || `@${cleanUsername}`,
       username: cleanUsername,
       initials: (row.initials || '').trim() || computeInitials(row.full_name, cleanUsername),
+      avatarUrl: normalizeAvatarUrl(row.avatar_url),
       bio: row.bio || '',
       state: row.state || 'Nigeria',
       city: row.city || '',

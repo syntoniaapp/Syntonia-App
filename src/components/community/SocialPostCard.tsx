@@ -16,6 +16,10 @@ import {
 import { SocialPost } from '../../types/syntonia';
 import { useSyntonia } from '../../context/SyntoniaContext';
 import { useMediaViewer } from '../../context/MediaViewerContext';
+import {
+  normalizeProfilePictureUrl,
+  useProfilePictureViewer,
+} from '../../context/ProfilePictureViewerContext';
 import { useNavigationHistory } from '../../context/NavigationHistoryContext';
 import { ImageWithFallback } from '../common/ImageWithFallback';
 import { CollapsePanel, EASE_SMOOTH, SPRING_TACTILE } from '../common/MotionPrimitives';
@@ -28,6 +32,18 @@ interface SocialPostCardProps {
   post: SocialPost;
   onSelectHashtag?: (tag: string) => void;
   hideFollowButton?: boolean;
+}
+
+function getAuthorInitials(fullName?: string, fallback?: string): string {
+  const parts = (fullName || '').trim().split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+  }
+  if (parts.length === 1 && parts[0].length > 0) {
+    return parts[0].slice(0, 2).toUpperCase();
+  }
+  const fb = (fallback || '').trim();
+  return fb ? fb.slice(0, 2).toUpperCase() : 'SY';
 }
 
 export const SocialPostCard: React.FC<SocialPostCardProps> = ({
@@ -47,6 +63,7 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
     isFollowingHandle,
   } = useSyntonia();
   const { openMediaViewer } = useMediaViewer();
+  const { openProfilePictureViewer } = useProfilePictureViewer();
   const { captureHomeAnchor } = useNavigationHistory();
   const articleRef = useRef<HTMLElement | null>(null);
   const [showComments, setShowComments] = useState(false);
@@ -55,6 +72,7 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
   const [followError, setFollowError] = useState<string | null>(null);
   const [followPending, setFollowPending] = useState(false);
   const [shareFeedback, setShareFeedback] = useState(false);
+  const [failedAvatarUrls, setFailedAvatarUrls] = useState<string[]>([]);
   const navigate = useNavigate();
 
   const cleanUsername = post.authorHandle.replace(/^@+/, '');
@@ -73,6 +91,26 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
     Boolean(post.isFollowingAuthor);
   const profilePath = `/u/${encodeURIComponent(cleanUsername)}`;
   const postDetailPath = `/post/${encodeURIComponent(post.id)}`;
+  const isSignedInAuthor =
+    Boolean(user.id && post.authorId === user.id) ||
+    post.authorId === 'current-user' ||
+    Boolean(user.username && cleanUsername.toLowerCase() === user.username.toLowerCase());
+  const avatarCandidates = isSignedInAuthor
+    ? [
+        normalizeProfilePictureUrl(user.avatarUrl),
+        normalizeProfilePictureUrl(post.authorAvatarUrl),
+      ]
+    : [normalizeProfilePictureUrl(post.authorAvatarUrl)];
+  const authorAvatarUrl = avatarCandidates.find(
+    (url): url is string => Boolean(url && !failedAvatarUrls.includes(url))
+  );
+  const showAuthorAvatarImage = Boolean(authorAvatarUrl);
+  const resolvedOwnerUserId = isValidUuid(post.authorId)
+    ? post.authorId
+    : isSignedInAuthor && user.id
+      ? user.id
+      : undefined;
+  const authorInitials = getAuthorInitials(post.authorName, post.authorInitials);
 
   const openPostDetail = () => {
     const selectedText = window.getSelection?.()?.toString();
@@ -178,15 +216,46 @@ export const SocialPostCard: React.FC<SocialPostCardProps> = ({
         <Link
           to={profilePath}
           onClick={(e) => {
+            if (showAuthorAvatarImage && authorAvatarUrl) {
+              e.preventDefault();
+              e.stopPropagation();
+              openProfilePictureViewer({
+                imageUrl: authorAvatarUrl,
+                alt: post.authorName,
+                ownerUserId: resolvedOwnerUserId,
+                ownerUsername: cleanUsername,
+                isOwn: isSignedInAuthor,
+              });
+              return;
+            }
             e.stopPropagation();
             captureHomeAnchor(post.id, articleRef.current);
           }}
-          aria-label={`View ${post.authorName} profile`}
-          className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center text-xs font-bold shrink-0 hover:opacity-90 transition-opacity ${
+          aria-label={
+            showAuthorAvatarImage
+              ? `View ${post.authorName} profile picture`
+              : `View ${post.authorName} profile`
+          }
+          className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full overflow-hidden flex items-center justify-center text-xs font-bold shrink-0 hover:opacity-90 transition-opacity ${
             post.isOfficial ? 'bg-[#0509F9] text-white' : 'bg-[#0B1238] text-white'
           }`}
         >
-          {post.authorInitials}
+          {showAuthorAvatarImage ? (
+            <img
+              src={authorAvatarUrl}
+              alt={post.authorName}
+              onError={() => {
+                if (authorAvatarUrl) {
+                  setFailedAvatarUrls((prev) =>
+                    prev.includes(authorAvatarUrl) ? prev : [...prev, authorAvatarUrl]
+                  );
+                }
+              }}
+              className="w-full h-full object-cover"
+            />
+          ) : (
+            authorInitials
+          )}
         </Link>
 
         <div className="min-w-0 flex-1">
